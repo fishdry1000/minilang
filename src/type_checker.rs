@@ -54,7 +54,7 @@ pub fn check(code: &AST) -> Result<TypedAST, TypeError> {
     Ok(tree)
 }
 
-fn get_builtin_type(name: &str, type_vars: &mut TypeTree) -> TypeVar {
+fn get_type(name: &str, type_vars: &mut TypeTree) -> TypeVar {
     match name {
         "*" => {
             let from = type_vars
@@ -152,73 +152,57 @@ impl TypeTree {
                 left: left_a,
                 right: right_a,
             } => {
-                let Type::Call {
+                if let Type::Call {
                     left: left_b,
                     right: right_b,
                 } = &b
-                else {
-                    Err(TypeError::MismatchedTypeError {
-                        except: a,
-                        received: b,
-                    })?
-                };
-                self.union(left_a, left_b)?;
-                self.union(right_a, right_b)?;
+                {
+                    self.union(left_a, left_b)?;
+                    self.union(right_a, right_b)?;
+                }
             }
             Type::Transfer {
                 from: from_a,
                 to: to_a,
             } => {
-                let Type::Transfer {
+                if let Type::Transfer {
                     from: from_b,
                     to: to_b,
                 } = &b
-                else {
-                    Err(TypeError::MismatchedTypeError {
-                        except: a,
-                        received: b,
-                    })?
+                {
+                    self.union(from_a, from_b)?;
+                    self.union(to_a, to_b)?;
                 };
-                self.union(from_a, from_b)?;
-                self.union(to_a, to_b)?;
             }
             Type::Const(type_var_a) => {
-                let Type::Const(type_var_b) = &b else {
-                    Err(TypeError::MismatchedTypeError {
-                        except: a,
-                        received: b,
-                    })?
-                };
-                if std::mem::discriminant(&self.union_find.find(type_var_a))
-                    != std::mem::discriminant(&self.union_find.find(type_var_b))
-                    && !matches!(type_var_a, TypeVar::TypeVar(_))
-                    && !matches!(type_var_b, TypeVar::TypeVar(_))
-                {
-                    return Err(TypeError::MismatchedTypeError {
-                        except: a,
-                        received: b,
-                    });
-                }
-                if matches!(type_var_b, TypeVar::TypeVar(_)) {
-                    swap = true
+                if let Type::Const(type_var_b) = &b {
+                    if std::mem::discriminant(&self.union_find.find(type_var_a))
+                        != std::mem::discriminant(&self.union_find.find(type_var_b))
+                        && !matches!(type_var_a, TypeVar::TypeVar(_))
+                        && !matches!(type_var_b, TypeVar::TypeVar(_))
+                    {
+                        return Err(TypeError::MismatchedTypeError {
+                            except: a,
+                            received: b,
+                        });
+                    }
+                    if matches!(type_var_b, TypeVar::TypeVar(_)) {
+                        swap = true
+                    }
                 }
             }
             Type::Tuple(type_vars_a) => {
-                let Type::Tuple(type_vars_b) = &b else {
-                    Err(TypeError::MismatchedTypeError {
-                        except: a,
-                        received: b,
-                    })?
+                if let Type::Tuple(type_vars_b) = &b {
+                    if type_vars_a.len() != type_vars_b.len() {
+                        return Err(TypeError::MismatchedTypeError {
+                            except: a,
+                            received: b,
+                        });
+                    }
+                    for i in 0..type_vars_a.len() {
+                        self.union(&type_vars_a[i], &type_vars_b[i])?;
+                    }
                 };
-                if type_vars_a.len() != type_vars_b.len() {
-                    return Err(TypeError::MismatchedTypeError {
-                        except: a,
-                        received: b,
-                    });
-                }
-                for i in 0..type_vars_a.len() {
-                    self.union(&type_vars_a[i], &type_vars_b[i])?;
-                }
             }
         }
         let v = if swap {
@@ -245,7 +229,7 @@ fn build(code: &AST, type_vars: &mut TypeTree) -> Result<TypedAST, TypeError> {
                 Const::Int(_) => TypeVar::Int,
                 Const::Float(_) => TypeVar::Float,
                 Const::Str(_) => TypeVar::Str,
-                Const::Name(name) => get_builtin_type(name, type_vars),
+                Const::Name(name) => get_type(name, type_vars),
             },
             span,
         },

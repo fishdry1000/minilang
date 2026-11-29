@@ -1,0 +1,41 @@
+Type(()) == ()
+Type(a -> b) == Type(a) -> Type(b)
+Type(a, b, ...) == Type(a), Type(b, ...)
+Type(f x) == Type(f) Type(x)
+
+(x -> f x) a == f a
+
+a: T => Type(a) == T
+
+====================================
+
+p: Point == (1, 1)
+=> Point == Type(1, 1)
+=> Point == Type(1), Type(1)
+=> Point == Int, Int
+
+add == (a: Int, b: Int) -> c: Int
+=> Type(add) == Type((a: Int, b: Int) -> c: Int)
+=> Type(add) == (Type(a: Int), Type(b: Int)) -> Type(c: Int)
+=> Type(add) == (Int, Int) -> Int
+
+add2 == (a, b) -> add(a, b)
+=> Type(add2) == Type((a, b) -> add(a, b))
+=> Type(add2) == (Type(a), Type(b)) -> Type(add) Type(a, b)
+=> Type(add2) == (Type(a), Type(b)) -> ((Int, Int) -> Int)(Type(a), Type(b))
+=> Type(add2) == (Type(a), Type(b)) -> Int && Type(a), Type(b) == Int, Int
+=> Type(add2) == (Int, Int) -> Int
+
+Node == () -> Node
+n: Node == () -> x
+=> Type(n) == () -> Type(x)
+=> Node == () -> Type(x)
+=> () -> Node == () -> Type(x)
+=> () == () && Node == Type(x)
+=> Type(x) == Node
+
+// Repeat == (e, n: Int) -> *一个重复 n 次 e 的元组*
+Vec == (T, n) -> Repeat(T, n) 
+(1, 2, 3, 4): Vec(Int, 4)
+=> Type(1, 2, 3, 4) == Vec(Int, 4)
+=> Int, Int, Int, Int == Int, Int, Int, Int

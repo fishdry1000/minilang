@@ -1,3 +1,10 @@
-= (a, (* (1, a)))
-// ((int, int) int)(int, int) == int
+(), a = 1 * a,
+// Type(=) == (T, T) -> ()
+// Type(*) == (Int, Int) -> Int
+// Type(a = 1 * a) == ((T, T) -> ())(Type(a), (((Int, Int) -> Int)(Int, Type(a))))
 
+b = b * 1 // a: Int
+// Type(:) := (T, Type(T)) -> T
+// Type(:(a, Int)) == ((T, Type(T)) -> T)(Type(a), Type(Int)) 
+// => Type(a) == T && Type(T) == Type(Int)
+// => Type(a) == T == Int

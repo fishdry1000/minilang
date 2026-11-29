@@ -20,7 +20,10 @@ pub enum Const {
     Name(String),
 }
 
-const SPLITTERS: &[&str] = &["->", "=", ":", ".", "?"];
+const SPLITTERS: &[&str] = &[
+    "->", "==", "!=", "<=", ">=", "&&", "||", "=", "<", ">", "+", "-", "*", "/", "%", "^", "!",
+    "&", "|", ":", ".", "?",
+];
 const OPEN_CHAR: char = '(';
 const CLOSE_CHAR: char = ')';
 const STR_CHAR: char = '"';
@@ -257,6 +260,19 @@ mod tests {
             float(0.14),
             string("a"),
         ];
+        assert_eq!(get_token_kind(input), output);
+    }
+
+    #[test]
+    fn tokenize_operators() {
+        let input = "a+b-c*d/e%f^g==h!=i<j<=k>l>=m&&n||o";
+        let output = [
+            "a", "+", "b", "-", "c", "*", "d", "/", "e", "%", "f", "^", "g", "==", "h", "!=", "i",
+            "<", "j", "<=", "k", ">", "l", ">=", "m", "&&", "n", "||", "o",
+        ]
+        .into_iter()
+        .map(name)
+        .collect::<Vec<_>>();
         assert_eq!(get_token_kind(input), output);
     }
 
