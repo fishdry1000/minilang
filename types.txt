@@ -1,0 +1,86 @@
+Type(()) == ()
+Type(a -> b) == Type(a) -> Type(b)
+Type(f x) == Type(f) Type(x)
+Type(a, b, ...) == Type(a), Type(b, ...)
+Type(a | b | ...) == Type(a) | Type(b | ...)
+Type(#i a) == #i Type(a)
+
+(x -> f x) a == f a <=> Type(x) == Type(a)
+(a -> b) a == b
+(f0 | f1 | ... | fn | ...)(#n x) == fn x
+x -> a | y -> a == (x | y) -> a
+a -> b == x -> y <=> a == x && b == y
+a, b, ... == x, y, ... <=> a == x && b, ... == y, ...
+a | b == x | y <=> a == x && b == y
+
+#: Int -> (x -> ...)
+a: T == (T -> a) Type(a)
+
+====================================
+
+p: Point == (1, 1)
+=> Point == Type(1, 1)
+=> Point == Type(1), Type(1)
+=> Point == Int, Int
+
+add == (a: Int, b: Int) -> c: Int
+=> Type(add) == Type((a: Int, b: Int) -> c: Int)
+=> Type(add) == (Type(a: Int), Type(b: Int)) -> Type(c: Int)
+=> Type(add) == (Int, Int) -> Int
+
+add2 == (a, b) -> add(a, b)
+=> Type(add2) == Type((a, b) -> add(a, b))
+=> Type(add2) == (Type(a), Type(b)) -> Type(add) Type(a, b)
+=> Type(add2) == (Type(a), Type(b)) -> ((Int, Int) -> Int)(Type(a), Type(b))
+=> Type(add2) == (Type(a), Type(b)) -> Int && Type(a), Type(b) == Int, Int
+=> Type(add2) == (Int, Int) -> Int
+
+Node == () -> Node
+n: Node == () -> x
+=> Type(n) == () -> Type(x)
+=> Node == () -> Type(x)
+=> () -> Node == () -> Type(x)
+=> () == () && Node == Type(x)
+=> Type(x) == Node
+
+// Repeat == (e, n: Int) -> *一个重复 n 次 e 的元组*
+Vec == (T, n) -> Repeat(T, n) 
+(1, 2, 3, 4): Vec(Int, 4)
+=> Type(1, 2, 3, 4) == Vec(Int, 4)
+=> Int, Int, Int, Int == Int, Int, Int, Int
+
+x = #0 42
+=> Type(#0 42) == #0 Int
+i2s == i: Int -> s: String
+_ == (i2s | s: String -> s) x
+=> Type(_) == (Int -> String | String -> String)(#0 Int)
+=> Type(_) == ((Int | String) -> String)(#0 Int)
+=> Type(_) == String
+
+Bool == () | ()
+false: Bool == #0 ()
+true: Bool == #1 ()
+if == (b: Bool, t: () -> T, f: () -> T) -> (_0 -> f() | _1 -> t()) b
+=> Type(if) == (Bool, () -> T, () -> T) -> (Type(_0) -> T | Type(_1) -> T) Bool
+=> Type(if) == (Bool, () -> T, () -> T) -> (Type(_0) | Type(_1) -> T)(() | ())
+=> Type(if) == (Bool, () -> T, () -> T) -> T && Type(_0) == () && Type(_1) == ()
+_ == if(true, () -> 1, () -> 0)
+=> _ == ((b: Bool, t: () -> T, f: () -> T) -> (_0 -> f() | _1 -> t()) b)(true, () -> 1, () -> 0)
+=> _ == (_0 -> (() -> 0)() | _1 -> (() -> 1)()) true
+=> _ == (_0 -> (() -> 0)() | _1 -> (() -> 1)())(#1 ())
+=> _ == 1
+
+f: Int -> String
+x: Int | Float
+=> Type(f x) == (Int -> String)(Int | Float) // error: Type(Int) != Type(Int) | Type(Float)
+
+Option == T -> (() | T)
+n == #0 ()
+s == #1 1
+or == (a: Option T, b: Option T) -> (_0 -> b | _1 -> a) a
+=> Type(or) == (Option T, Option T) -> (Type(_0) -> Option T | Type(_1) -> Option T)(Option T)
+=> Type(or) == (() | T, () | T) -> ((Type(_0) | Type(_1)) -> () | T)(() | T)
+=> Type(or) == (() | T, () | T) -> () | T && Type(_0) == () && Type(_1) == T
+_ == or(n, s)
+=> Type(_) == ((() | T, () | T) -> () | T)(#0 (), #1 Int)
+=> Type(_) == () | Int // 第 10 行规则的推论

@@ -8,7 +8,8 @@ pub type Token = Spanned<TokenKind>;
 pub enum TokenKind {
     Open,
     Close,
-    Separator,
+    Comma,
+    Pipe,
     Const(Const),
 }
 
@@ -22,12 +23,13 @@ pub enum Const {
 
 const SPLITTERS: &[&str] = &[
     "->", "==", "!=", "<=", ">=", "&&", "||", "=", "<", ">", "+", "-", "*", "/", "%", "^", "!",
-    "&", "|", ":", ".", "?",
+    "&", "|", ":", ".", ",", "?",
 ];
 const OPEN_CHAR: char = '(';
 const CLOSE_CHAR: char = ')';
 const STR_CHAR: char = '"';
-const SEPARATOR_CHAR: char = ',';
+const COMMA_CHAR: char = ',';
+const PIPE_CHAR: char = '|';
 const INLINE_COMMENT_STARTER: &str = "//";
 
 pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
@@ -50,6 +52,24 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
     impl<'a> Eater<'a> {
         fn get(self) -> Vec<Token> {
             self.result
+                .into_iter()
+                .map(|t| match t {
+                    Token {
+                        span,
+                        value: TokenKind::Const(Const::Name(s)),
+                    } => Token {
+                        span,
+                        value: if s == String::from(PIPE_CHAR) {
+                            TokenKind::Pipe
+                        } else if s == String::from(COMMA_CHAR) {
+                            TokenKind::Comma
+                        } else {
+                            TokenKind::Const(Const::Name(s))
+                        },
+                    },
+                    t => t,
+                })
+                .collect()
         }
 
         fn push<E>(&mut self, f: impl FnOnce(&str) -> Result<TokenKind, E>) -> Result<(), E> {
@@ -133,9 +153,6 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
                 } else if c == CLOSE_CHAR {
                     eater.step(c.len_utf8());
                     eater.push::<()>(|_| Ok(TokenKind::Close)).unwrap();
-                } else if c == SEPARATOR_CHAR {
-                    eater.step(c.len_utf8());
-                    eater.push::<()>(|_| Ok(TokenKind::Separator)).unwrap();
                 } else if eater.get_left().starts_with(INLINE_COMMENT_STARTER) {
                     eater.status = Status::InlineComment;
                 } else if c.is_ascii_digit() {
@@ -149,10 +166,7 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
             }
             Status::Name => {
                 if c.is_whitespace()
-                    || c == OPEN_CHAR
-                    || c == CLOSE_CHAR
-                    || c == STR_CHAR
-                    || c == SEPARATOR_CHAR
+                    || matches!(c, OPEN_CHAR | CLOSE_CHAR | STR_CHAR)
                     || eater.get_left().starts_with(INLINE_COMMENT_STARTER)
                 {
                     eater.push_name();
@@ -250,7 +264,7 @@ mod tests {
             TokenKind::Close,
             name(":"),
             name("f"),
-            TokenKind::Separator,
+            TokenKind::Comma,
             name("."),
             name("xxxxxx"),
             name("?"),

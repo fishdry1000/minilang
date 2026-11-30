@@ -22,6 +22,7 @@ pub enum TypedASTKind {
     },
     Const(Const),
     Tuple(Vec<TypedAST>),
+    // Union(Vec<TypedAST>),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Hash)]
@@ -30,6 +31,7 @@ pub enum Type {
     Transfer { from: TypeVar, to: TypeVar },
     Const(TypeVar),
     Tuple(Vec<TypeVar>),
+    // Union(Vec<TypeVar>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -139,7 +141,9 @@ impl TypeTree {
             Type::Const(type_var) => Type::Const(self.union_find.find(type_var)),
             Type::Tuple(type_vars) => {
                 Type::Tuple(type_vars.iter().map(|v| self.union_find.find(v)).collect())
-            }
+            } // Type::Union(type_vars) => {
+              //     Type::Union(type_vars.iter().map(|v| self.union_find.find(v)).collect())
+              // }
         }
     }
 
@@ -261,6 +265,7 @@ fn build(code: &AST, type_vars: &mut TypeTree) -> Result<TypedAST, TypeError> {
                 span,
             }
         }
+        ASTKind::Union(_) => todo!(),
     })
 }
 

@@ -25,6 +25,8 @@ pub enum ParserError {
     ExtraCloseError(Range<usize>),
     #[error("nothing to separate: {0:?}")]
     NothingToSeparate(Range<usize>),
+    #[error("expected a union member after '|': {0:?}")]
+    MissingUnionMember(Range<usize>),
 }
 
 #[derive(Debug, Error)]
