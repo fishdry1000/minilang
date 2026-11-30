@@ -1,0 +1,7 @@
+// infixes
+(->): (T, R) -> (T -> f)
+(:): (T, Type T) -> T
+(=): (T, T) -> T
+
+// normals
+(Type): T -> Type T

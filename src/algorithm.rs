@@ -65,15 +65,6 @@ impl<L: Hash + Eq + Clone, R: Hash + Eq + Clone> BiHashMap<L, R> {
         self.rl.get(r)
     }
 
-    pub fn mv(&mut self, l: &L, to: R) -> Option<R> {
-        let r = self.lr.insert(l.clone(), to.clone());
-        self.rl.insert(to, l.clone());
-
-        r.inspect(|r| {
-            self.rl.remove(r);
-        })
-    }
-
     pub fn rm(&mut self, l: &L) -> Option<R> {
         self.lr.remove(l).inspect(|r| {
             self.rl.remove(r);

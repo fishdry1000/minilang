@@ -30,8 +30,9 @@ pub enum Type {
     Call { left: TypeVar, right: TypeVar },
     Transfer { from: TypeVar, to: TypeVar },
     Const(TypeVar),
+    Type(TypeVar),
     Tuple(Vec<TypeVar>),
-    // Union(Vec<TypeVar>),
+    Union(Vec<TypeVar>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -139,11 +140,13 @@ impl TypeTree {
                 to: self.union_find.find(to),
             },
             Type::Const(type_var) => Type::Const(self.union_find.find(type_var)),
+            Type::Type(type_var) => Type::Type(self.union_find.find(type_var)),
             Type::Tuple(type_vars) => {
                 Type::Tuple(type_vars.iter().map(|v| self.union_find.find(v)).collect())
-            } // Type::Union(type_vars) => {
-              //     Type::Union(type_vars.iter().map(|v| self.union_find.find(v)).collect())
-              // }
+            }
+            Type::Union(type_vars) => {
+                Type::Union(type_vars.iter().map(|v| self.union_find.find(v)).collect())
+            }
         }
     }
 
@@ -151,63 +154,41 @@ impl TypeTree {
         let a = self.get(va);
         let b = self.get(vb);
         let mut swap = false;
-        match &a {
-            Type::Call {
-                left: left_a,
-                right: right_a,
-            } => {
-                if let Type::Call {
-                    left: left_b,
-                    right: right_b,
-                } = &b
-                {
-                    self.union(left_a, left_b)?;
-                    self.union(right_a, right_b)?;
-                }
-            }
-            Type::Transfer {
-                from: from_a,
-                to: to_a,
-            } => {
-                if let Type::Transfer {
+        match (&a, &b) {
+            (
+                Type::Transfer {
+                    from: from_a,
+                    to: to_a,
+                },
+                Type::Transfer {
                     from: from_b,
                     to: to_b,
-                } = &b
-                {
-                    self.union(from_a, from_b)?;
-                    self.union(to_a, to_b)?;
-                };
+                },
+            ) => {
+                self.union(from_a, from_b)?;
+                self.union(to_a, to_b)?;
             }
-            Type::Const(type_var_a) => {
-                if let Type::Const(type_var_b) = &b {
-                    if std::mem::discriminant(&self.union_find.find(type_var_a))
-                        != std::mem::discriminant(&self.union_find.find(type_var_b))
-                        && !matches!(type_var_a, TypeVar::TypeVar(_))
-                        && !matches!(type_var_b, TypeVar::TypeVar(_))
-                    {
-                        return Err(TypeError::MismatchedTypeError {
-                            except: a,
-                            received: b,
-                        });
-                    }
-                    if matches!(type_var_b, TypeVar::TypeVar(_)) {
-                        swap = true
-                    }
+            (Type::Const(type_var_a), Type::Const(type_var_b))
+                if std::mem::discriminant(&self.union_find.find(type_var_a))
+                    == std::mem::discriminant(&self.union_find.find(type_var_b))
+                    || matches!(type_var_a, TypeVar::TypeVar(_))
+                    || matches!(type_var_b, TypeVar::TypeVar(_)) =>
+            {
+                if matches!(type_var_b, TypeVar::TypeVar(_)) {
+                    swap = true
                 }
             }
-            Type::Tuple(type_vars_a) => {
-                if let Type::Tuple(type_vars_b) = &b {
-                    if type_vars_a.len() != type_vars_b.len() {
-                        return Err(TypeError::MismatchedTypeError {
-                            except: a,
-                            received: b,
-                        });
-                    }
-                    for i in 0..type_vars_a.len() {
-                        self.union(&type_vars_a[i], &type_vars_b[i])?;
-                    }
-                };
+            (Type::Tuple(type_vars_a), Type::Tuple(type_vars_b))
+                if type_vars_a.len() == type_vars_b.len() =>
+            {
+                for i in 0..type_vars_a.len() {
+                    self.union(&type_vars_a[i], &type_vars_b[i])?;
+                }
             }
+            _ => Err(TypeError::MismatchedTypeError {
+                except: a,
+                received: b,
+            })?,
         }
         let v = if swap {
             self.union_find.union(vb, va)
