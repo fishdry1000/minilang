@@ -1,4 +1,4 @@
-use std::{fmt, ops::Range};
+use std::{collections::HashMap, fmt, ops::Range, rc::Rc};
 
 use crate::{
     error::RuntimeError,
@@ -6,13 +6,19 @@ use crate::{
     lexer::Const,
 };
 
-#[derive(Debug, PartialEq)]
+type Environment<'ir> = Rc<HashMap<&'ir str, Value<'ir>>>;
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value<'ir> {
     Const(Const),
     Tuple(Vec<Self>),
     Union(Vec<Self>),
     Builtin(Builtin),
-    Function { body: &'ir Expr },
+    Function {
+        parameter: &'ir Expr,
+        body: &'ir Expr,
+        captured: Environment<'ir>,
+    },
 }
 
 impl fmt::Display for Value<'_> {
@@ -43,53 +49,135 @@ impl fmt::Display for Value<'_> {
 }
 
 pub fn run(expr: &Expr) -> Result<Value<'_>, RuntimeError> {
+    evaluate(expr, &mut Environment::default())
+}
+
+fn evaluate<'ir>(
+    expr: &'ir Expr,
+    environment: &mut Environment<'ir>,
+) -> Result<Value<'ir>, RuntimeError> {
     match &expr.value {
         ExprKind::Const(value) => Ok(Value::Const(value.clone())),
+        ExprKind::Name(name) => {
+            environment
+                .get(name.as_str())
+                .cloned()
+                .ok_or_else(|| RuntimeError::UnboundName {
+                    name: name.clone(),
+                    span: expr.span.clone(),
+                })
+        }
         ExprKind::Tuple(items) => items
             .iter()
-            .map(run)
+            .map(|item| evaluate(item, environment))
             .collect::<Result<_, _>>()
             .map(Value::Tuple),
         ExprKind::Union(items) => items
             .iter()
-            .map(run)
+            .map(|item| evaluate(item, environment))
             .collect::<Result<_, _>>()
             .map(Value::Union),
         ExprKind::Builtin(builtin) => Ok(Value::Builtin(*builtin)),
-        ExprKind::Lambda(body) => Ok(Value::Function { body }),
-        ExprKind::MulInt { left, right } => multiply(run(left)?, run(right)?, &expr.span),
-        ExprKind::Call { function, argument } => call(function, argument),
+        ExprKind::Assign { pattern, value } => assign(pattern, value, environment),
+        ExprKind::Lambda { parameter, body } => Ok(Value::Function {
+            parameter,
+            body,
+            captured: Rc::clone(environment),
+        }),
+        ExprKind::MulInt { left, right } => multiply(
+            evaluate(left, environment)?,
+            evaluate(right, environment)?,
+            &expr.span,
+        ),
+        ExprKind::Call { function, argument } => call(function, argument, environment),
     }
 }
 
-fn call<'ir>(function: &'ir Expr, argument: &'ir Argument) -> Result<Value<'ir>, RuntimeError> {
-    match run(function)? {
-        Value::Function { body } => {
-            evaluate_argument(argument)?;
-            run(body)
+fn assign<'ir>(
+    pattern: &'ir Expr,
+    value: &'ir Expr,
+    environment: &mut Environment<'ir>,
+) -> Result<Value<'ir>, RuntimeError> {
+    let value = evaluate(value, environment)?;
+    bind(pattern, &value, environment)?;
+    Ok(value)
+}
+
+fn bind<'ir>(
+    pattern: &'ir Expr,
+    value: &Value<'ir>,
+    environment: &mut Environment<'ir>,
+) -> Result<(), RuntimeError> {
+    match (&pattern.value, value) {
+        (ExprKind::Name(name), _) if name == "_" => {}
+        (ExprKind::Name(name), _) => {
+            Rc::make_mut(environment).insert(name, value.clone());
         }
-        Value::Builtin(builtin) => call_builtin(builtin, argument),
+        (ExprKind::Tuple(patterns), Value::Tuple(values)) if patterns.len() == values.len() => {
+            for (pattern, value) in patterns.iter().zip(values) {
+                bind(pattern, value, environment)?;
+            }
+        }
+        _ => return Err(RuntimeError::BindingMismatch(pattern.span.clone())),
+    }
+    Ok(())
+}
+
+fn call<'ir>(
+    function: &'ir Expr,
+    argument: &'ir Argument,
+    environment: &mut Environment<'ir>,
+) -> Result<Value<'ir>, RuntimeError> {
+    match evaluate(function, environment)? {
+        Value::Function {
+            parameter,
+            body,
+            mut captured,
+        } => {
+            let argument = evaluate_argument(argument, environment)?;
+            bind(parameter, &argument, &mut captured)?;
+            evaluate(body, &mut captured)
+        }
+        Value::Builtin(builtin) => call_builtin(builtin, argument, environment),
         _ => Err(RuntimeError::NotCallable(function.span.clone())),
     }
 }
 
-fn evaluate_argument(argument: &Argument) -> Result<Value<'_>, RuntimeError> {
+fn evaluate_argument<'ir>(
+    argument: &'ir Argument,
+    environment: &mut Environment<'ir>,
+) -> Result<Value<'ir>, RuntimeError> {
     match &argument.value {
-        ArgumentKind::Pair(left, right) => Ok(Value::Tuple(vec![run(left)?, run(right)?])),
-        ArgumentKind::Expr(expr) => run(expr),
+        ArgumentKind::Pair(left, right) => Ok(Value::Tuple(vec![
+            evaluate(left, environment)?,
+            evaluate(right, environment)?,
+        ])),
+        ArgumentKind::Expr(expr) => evaluate(expr, environment),
     }
 }
 
-fn call_builtin(builtin: Builtin, argument: &Argument) -> Result<Value<'_>, RuntimeError> {
+fn call_builtin<'ir>(
+    builtin: Builtin,
+    argument: &'ir Argument,
+    environment: &mut Environment<'ir>,
+) -> Result<Value<'ir>, RuntimeError> {
     match (builtin, &argument.value) {
-        (Builtin::Assign, ArgumentKind::Pair(_, right)) => run(right),
-        (Builtin::Annotate, ArgumentKind::Pair(left, _)) => run(left),
-        (Builtin::Arrow, ArgumentKind::Pair(_, body)) => Ok(Value::Function { body }),
-        (Builtin::Multiply, ArgumentKind::Pair(left, right)) => {
-            multiply(run(left)?, run(right)?, &argument.span)
+        (Builtin::Assign, ArgumentKind::Pair(pattern, value)) => {
+            assign(pattern, value, environment)
         }
+        (Builtin::Annotate, ArgumentKind::Pair(left, _)) => evaluate(left, environment),
+        (Builtin::Arrow, ArgumentKind::Pair(parameter, body)) => Ok(Value::Function {
+            parameter,
+            body,
+            captured: Rc::clone(environment),
+        }),
+        (Builtin::Multiply, ArgumentKind::Pair(left, right)) => multiply(
+            evaluate(left, environment)?,
+            evaluate(right, environment)?,
+            &argument.span,
+        ),
         (Builtin::Multiply, ArgumentKind::Expr(expr)) => {
-            if let Value::Tuple(values) = run(expr)?
+            if let Value::Tuple(values) = evaluate(expr, environment)?
                 && let Ok([left, right]) = <[_; 2]>::try_from(values)
             {
                 multiply(left, right, &argument.span)
@@ -131,17 +219,41 @@ mod tests {
 
     #[test]
     fn evaluates_annotated_assignment_and_function_call() {
-        let ir = lower_source(r#"a: (Str, Int) = ("Str", 2), (x -> 1 * 3)(2)"#);
+        let ir = lower_source(include_str!("../examples/add.mini"));
         assert_eq!(run(&ir).unwrap().to_string(), r#"(("Str", 2), 3)"#);
     }
 
     #[test]
-    fn names_are_independent() {
+    fn assignment_and_parameters_bind_names() {
         let ir = lower_source(r#"a = 1, a = "two", a, (a -> a)(2)"#);
-        assert_eq!(run(&ir).unwrap().to_string(), r#"(1, "two", a, a)"#);
+        assert_eq!(run(&ir).unwrap().to_string(), r#"(1, "two", "two", 2)"#);
 
         let ir = lower_source("a * 3");
-        assert!(matches!(run(&ir), Err(RuntimeError::ExpectedIntegers(_))));
+        assert!(matches!(run(&ir), Err(RuntimeError::UnboundName { name, .. }) if name == "a"));
+    }
+
+    #[test]
+    fn closures_capture_the_definition_scope() {
+        let ir = lower_source(r#"a = 2, f = (x -> a * x), a = "outer", f(3), a"#);
+        assert_eq!(
+            run(&ir).unwrap().to_string(),
+            r#"(2, <function>, "outer", 6, "outer")"#
+        );
+
+        let ir = lower_source("f = ((x -> y -> x * y)(2)), f(3)");
+        assert_eq!(run(&ir).unwrap().to_string(), "(<function>, 6)");
+    }
+
+    #[test]
+    fn destructures_bindings_and_parameters() {
+        let ir = lower_source("(x: Int, (y, _)) = (2, (3, 4)), ((a, b) -> a * b)(x, y)");
+        assert_eq!(run(&ir).unwrap().to_string(), "((2, (3, 4)), 6)");
+    }
+
+    #[test]
+    fn function_locals_do_not_leak() {
+        let ir = lower_source("(() -> (local = 1))(), local");
+        assert!(matches!(run(&ir), Err(RuntimeError::UnboundName { name, .. }) if name == "local"));
     }
 
     #[test]
@@ -156,7 +268,10 @@ mod tests {
     #[test]
     fn lowers_direct_builtins() {
         let ir = lower_source("a = ((x -> 1 * 3): (Int -> Int))");
-        let ExprKind::Lambda(body) = ir.value else {
+        let ExprKind::Assign { value, .. } = ir.value else {
+            panic!("expected an assignment");
+        };
+        let ExprKind::Lambda { body, .. } = value.value else {
             panic!("expected a lambda");
         };
         assert!(matches!(body.value, ExprKind::MulInt { .. }));
@@ -164,8 +279,8 @@ mod tests {
 
     #[test]
     fn calls_builtins_with_computed_functions_and_arguments() {
-        let ir = lower_source("*(x = (2, 3)), (x -> *)(())(2, 3), (x -> (=))(())(a, 1)");
-        assert_eq!(run(&ir).unwrap().to_string(), "(6, 6, 1)");
+        let ir = lower_source("*(x = (2, 3)), (x -> *)(())(2, 3), (x -> (=))(())(a, 1), a");
+        assert_eq!(run(&ir).unwrap().to_string(), "(6, 6, 1, 1)");
 
         let ir = lower_source("(x -> (=))(())(b = (a, 1))");
         assert!(matches!(run(&ir), Err(RuntimeError::ExpectedPair { .. })));

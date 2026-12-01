@@ -1,4 +1,9 @@
-use std::{collections::HashSet, hash::Hash, ops::Range, sync::atomic::AtomicUsize};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    ops::Range,
+    sync::atomic::AtomicUsize,
+};
 
 use crate::{
     algorithm::{BiHashMap, UnionFind},
@@ -181,6 +186,7 @@ impl TypeVar {
 pub fn check(code: &AST, content: &str) -> Result<TypedAST, TypeError> {
     let mut ts = TypeTree::new();
     let mut tree = build(code, &mut ts)?;
+    bind_names(&tree, &mut ts, &mut HashMap::new(), false)?;
     clean(&mut tree, &mut ts, content)?;
     Ok(tree)
 }
@@ -432,16 +438,27 @@ impl TypeTree {
     }
 }
 
+pub(crate) fn primitive_type(name: &str) -> Option<TypeVar> {
+    match name {
+        "Int" => Some(TypeVar::Int),
+        "Str" => Some(TypeVar::Str),
+        _ => None,
+    }
+}
+
 fn get_const_type(c: &Const, type_vars: &mut TypeTree) -> TypeVar {
     match c {
         Const::Int(_) => type_var!(type_vars, Int),
         Const::Float(_) => type_var!(type_vars, Float),
         Const::Str(_) => type_var!(type_vars, Str),
-        Const::Name(name) => match name.as_str() {
-            "Int" => type_var!(type_vars, { Int }),
-            "Str" => type_var!(type_vars, { Str }),
-            _ => type_var!(type_vars, [t], [t]),
-        },
+        Const::Name(name) => {
+            if let Some(primitive) = primitive_type(name) {
+                let inner = type_vars.link(&Type::Const(primitive));
+                type_vars.link(&Type::Type(inner))
+            } else {
+                type_var!(type_vars, [t], [t])
+            }
+        }
     }
 }
 
@@ -513,6 +530,96 @@ fn build(code: &AST, type_vars: &mut TypeTree) -> Result<TypedAST, TypeError> {
     })
 }
 
+type NameTypes<'ast> = HashMap<&'ast str, &'ast TypeVar>;
+
+fn bind_names<'ast>(
+    code: &'ast TypedAST,
+    type_vars: &mut TypeTree,
+    names: &mut NameTypes<'ast>,
+    in_annotation: bool,
+) -> Result<(), TypeError> {
+    match &code.kind {
+        TypedASTKind::Const(Const::Name(name)) => {
+            if let Some(typing) = names.get(name.as_str()) {
+                type_vars.unify(&code.typing, typing)?;
+            }
+        }
+        TypedASTKind::Tuple(items) | TypedASTKind::Union(items) => {
+            for item in items {
+                bind_names(item, type_vars, names, in_annotation)?;
+            }
+        }
+        TypedASTKind::Call { left, right } => {
+            if !in_annotation
+                && let (TypedASTKind::Builtin(builtin), TypedASTKind::Tuple(items)) =
+                    (&left.kind, &right.kind)
+                && let [first, second] = items.as_slice()
+            {
+                match builtin {
+                    Builtin::Assign => {
+                        bind_names(second, type_vars, names, false)?;
+                        let mut bindings = HashMap::new();
+                        bind_pattern_names(first, type_vars, names, &mut bindings)?;
+                        names.extend(bindings);
+                        return Ok(());
+                    }
+                    Builtin::Arrow => {
+                        let mut bindings = HashMap::new();
+                        bind_pattern_names(first, type_vars, names, &mut bindings)?;
+                        let mut local = names.clone();
+                        local.extend(bindings);
+                        return bind_names(second, type_vars, &mut local, false);
+                    }
+                    Builtin::Annotate => {
+                        bind_names(first, type_vars, names, false)?;
+                        return bind_names(second, type_vars, names, true);
+                    }
+                    Builtin::Multiply => {}
+                }
+            }
+            bind_names(left, type_vars, names, in_annotation)?;
+            bind_names(right, type_vars, names, in_annotation)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn bind_pattern_names<'ast>(
+    pattern: &'ast TypedAST,
+    type_vars: &mut TypeTree,
+    names: &mut NameTypes<'ast>,
+    bindings: &mut NameTypes<'ast>,
+) -> Result<(), TypeError> {
+    match &pattern.kind {
+        TypedASTKind::Const(Const::Name(name)) if primitive_type(name).is_none() => {
+            if name != "_" && bindings.insert(name, &pattern.typing).is_some() {
+                return Err(TypeError::DuplicateBinding {
+                    name: name.clone(),
+                    span: pattern.span.clone(),
+                });
+            }
+        }
+        TypedASTKind::Tuple(items) => {
+            for item in items {
+                bind_pattern_names(item, type_vars, names, bindings)?;
+            }
+        }
+        TypedASTKind::Call { left, right } => {
+            if let TypedASTKind::Builtin(Builtin::Annotate) = left.kind
+                && let TypedASTKind::Tuple(items) = &right.kind
+                && let [pattern, annotation] = items.as_slice()
+            {
+                bind_pattern_names(pattern, type_vars, names, bindings)?;
+                return bind_names(annotation, type_vars, names, true);
+            }
+            return Err(TypeError::InvalidBindingPattern(pattern.span.clone()));
+        }
+        _ => return Err(TypeError::InvalidBindingPattern(pattern.span.clone())),
+    }
+    Ok(())
+}
+
 fn clean(code: &mut TypedAST, type_vars: &mut TypeTree, content: &str) -> Result<(), TypeError> {
     let TypedAST {
         typing,
@@ -558,6 +665,13 @@ mod tests {
     #[test]
     fn tuple_annotation_rejects_mismatched_element() {
         assert!(check_source("a: (Int, Int) = (1, \"two\")").is_err());
+    }
+
+    #[test]
+    fn references_use_the_binding_type() {
+        assert!(check_source(r#"x = "two", x * 3"#).is_err());
+        assert!(check_source("id = (x -> x), id(2): Str").is_err());
+        assert!(check_source("T = Int, x: T = 2, x * 3").is_ok());
     }
 
     fn pending_call() -> (TypeTree, TypeVar, TypeVar) {

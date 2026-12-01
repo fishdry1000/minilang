@@ -36,10 +36,22 @@ pub enum TypeError {
         except: crate::type_checker::TypeUnfolded,
         received: crate::type_checker::TypeUnfolded,
     },
+
+    #[error("invalid binding pattern at {0:?}")]
+    InvalidBindingPattern(Range<usize>),
+
+    #[error("duplicate binding for '{name}' at {span:?}")]
+    DuplicateBinding { name: String, span: Range<usize> },
 }
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("unbound name '{name}' at {span:?}")]
+    UnboundName { name: String, span: Range<usize> },
+
+    #[error("value does not match binding pattern at {0:?}")]
+    BindingMismatch(Range<usize>),
+
     #[error("value is not callable at {0:?}")]
     NotCallable(Range<usize>),
 

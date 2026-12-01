@@ -4,7 +4,7 @@ pub use crate::type_checker::Builtin;
 use crate::{
     error::Spanned,
     lexer::Const,
-    type_checker::{TypedAST, TypedASTKind},
+    type_checker::{TypedAST, TypedASTKind, primitive_type},
 };
 
 pub type Expr = Spanned<ExprKind>;
@@ -13,10 +13,18 @@ pub type Argument = Spanned<ArgumentKind>;
 #[derive(Debug, PartialEq)]
 pub enum ExprKind {
     Const(Const),
+    Name(String),
     Tuple(Vec<Expr>),
     Union(Vec<Expr>),
     Builtin(Builtin),
-    Lambda(Box<Expr>),
+    Assign {
+        pattern: Box<Expr>,
+        value: Box<Expr>,
+    },
+    Lambda {
+        parameter: Box<Expr>,
+        body: Box<Expr>,
+    },
     MulInt {
         left: Box<Expr>,
         right: Box<Expr>,
@@ -36,6 +44,9 @@ pub enum ArgumentKind {
 
 pub fn lower(ast: &TypedAST) -> Expr {
     let value = match &ast.kind {
+        TypedASTKind::Const(Const::Name(name)) if primitive_type(name).is_none() => {
+            ExprKind::Name(name.clone())
+        }
         TypedASTKind::Const(value) => ExprKind::Const(value.clone()),
         TypedASTKind::Builtin(builtin) => ExprKind::Builtin(*builtin),
         TypedASTKind::Tuple(items) => ExprKind::Tuple(items.iter().map(lower).collect()),
@@ -54,10 +65,19 @@ fn lower_call(function: &TypedAST, argument: &TypedAST, span: Range<usize>) -> E
     {
         if let TypedASTKind::Builtin(builtin) = function.kind {
             return match builtin {
-                Builtin::Assign => lower(right),
+                Builtin::Assign => Expr {
+                    value: ExprKind::Assign {
+                        pattern: Box::new(lower(left)),
+                        value: Box::new(lower(right)),
+                    },
+                    span,
+                },
                 Builtin::Annotate => lower(left),
                 Builtin::Arrow => Expr {
-                    value: ExprKind::Lambda(Box::new(lower(right))),
+                    value: ExprKind::Lambda {
+                        parameter: Box::new(lower(left)),
+                        body: Box::new(lower(right)),
+                    },
                     span,
                 },
                 Builtin::Multiply => Expr {
