@@ -37,3 +37,21 @@ pub enum TypeError {
         received: crate::type_checker::TypeUnfolded,
     },
 }
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("value is not callable at {0:?}")]
+    NotCallable(Range<usize>),
+
+    #[error("'{operator}' expects a pair at {span:?}")]
+    ExpectedPair {
+        operator: &'static str,
+        span: Range<usize>,
+    },
+
+    #[error("'*' expects two integers at {0:?}")]
+    ExpectedIntegers(Range<usize>),
+
+    #[error("integer multiplication overflow at {0:?}")]
+    IntegerOverflow(Range<usize>),
+}

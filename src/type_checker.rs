@@ -48,8 +48,8 @@ macro_rules! type_var {
 #[derive(Debug)]
 pub struct TypedAST {
     typing: TypeVar,
-    kind: TypedASTKind,
-    span: Range<usize>,
+    pub(crate) kind: TypedASTKind,
+    pub(crate) span: Range<usize>,
 }
 
 #[derive(Debug)]
@@ -59,8 +59,47 @@ pub enum TypedASTKind {
         right: Box<TypedAST>,
     },
     Const(Const),
+    Builtin(Builtin),
     Tuple(Vec<TypedAST>),
-    // Union(Vec<TypedAST>),
+    Union(Vec<TypedAST>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Assign,
+    Annotate,
+    Arrow,
+    Multiply,
+}
+
+impl Builtin {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "=" => Some(Self::Assign),
+            ":" => Some(Self::Annotate),
+            "->" => Some(Self::Arrow),
+            "*" => Some(Self::Multiply),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Assign => "=",
+            Self::Annotate => ":",
+            Self::Arrow => "->",
+            Self::Multiply => "*",
+        }
+    }
+
+    fn typing(self, type_vars: &mut TypeTree) -> TypeVar {
+        match self {
+            Self::Assign => type_var!(type_vars, [t], ([t], [t]) -> [t]),
+            Self::Annotate => type_var!(type_vars, [t], ([t], {[t]}) -> [t]),
+            Self::Arrow => type_var!(type_vars, [t, r], ([t], [r]) -> ([t] -> [r])),
+            Self::Multiply => type_var!(type_vars, (Int, Int) -> Int),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Hash)]
@@ -230,6 +269,13 @@ impl TypeTree {
                     .collect::<Result<Vec<_>, _>>()?;
                 self.link(&Type::Tuple(elements))
             }
+            Type::Union(elements) => {
+                let elements = elements
+                    .iter()
+                    .map(|element| self.normalize_inner(element, active))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.link(&Type::Union(elements))
+            }
             Type::Call { left, right } => {
                 let left = self.normalize_inner(&left, active)?;
                 let right = self.normalize_inner(&right, active)?;
@@ -262,11 +308,9 @@ impl TypeTree {
                             .collect();
                         self.link(&Type::Tuple(elements))
                     }
-                    Type::Union(_) => todo!(),
                     _ => self.link(&Type::Type(inner)),
                 }
             }
-            Type::Union(_) => todo!(),
         };
         active.remove(&root);
         Ok(normalized)
@@ -345,6 +389,7 @@ impl TypeTree {
                 return self.unify_inner(&va, &vb, seen);
             }
             (Type::Tuple(type_vars_a), Type::Tuple(type_vars_b))
+            | (Type::Union(type_vars_a), Type::Union(type_vars_b))
                 if type_vars_a.len() == type_vars_b.len() =>
             {
                 for i in 0..type_vars_a.len() {
@@ -392,11 +437,7 @@ fn get_const_type(c: &Const, type_vars: &mut TypeTree) -> TypeVar {
         Const::Int(_) => type_var!(type_vars, Int),
         Const::Float(_) => type_var!(type_vars, Float),
         Const::Str(_) => type_var!(type_vars, Str),
-        Const::Name(name) => match name as &str {
-            "*" => type_var!(type_vars, (Int, Int) -> Int),
-            "=" => type_var!(type_vars, [t], ([t], [t]) -> [t]),
-            ":" => type_var!(type_vars, [t], ([t], {[t]}) -> [t]),
-            "->" => type_var!(type_vars, [t, r], ([t], [r]) -> ([t] -> [r])),
+        Const::Name(name) => match name.as_str() {
             "Int" => type_var!(type_vars, { Int }),
             "Str" => type_var!(type_vars, { Str }),
             _ => type_var!(type_vars, [t], [t]),
@@ -408,11 +449,23 @@ fn build(code: &AST, type_vars: &mut TypeTree) -> Result<TypedAST, TypeError> {
     let AST { span, value } = code;
     let span = span.clone();
     Ok(match value {
-        ASTKind::Const(c) => TypedAST {
-            kind: TypedASTKind::Const(c.clone()),
-            typing: get_const_type(c, type_vars),
-            span,
-        },
+        ASTKind::Const(c) => {
+            if let Const::Name(name) = c
+                && let Some(builtin) = Builtin::from_name(name)
+            {
+                TypedAST {
+                    kind: TypedASTKind::Builtin(builtin),
+                    typing: builtin.typing(type_vars),
+                    span,
+                }
+            } else {
+                TypedAST {
+                    kind: TypedASTKind::Const(c.clone()),
+                    typing: get_const_type(c, type_vars),
+                    span,
+                }
+            }
+        }
         ASTKind::Call { left, right } => {
             let left = build(left, type_vars)?;
             let right = build(right, type_vars)?;
@@ -441,7 +494,22 @@ fn build(code: &AST, type_vars: &mut TypeTree) -> Result<TypedAST, TypeError> {
                 span,
             }
         }
-        ASTKind::Union(_) => todo!(),
+        ASTKind::Union(asts) => {
+            let variants: Vec<TypedAST> = asts
+                .iter()
+                .map(|variant| build(variant, type_vars))
+                .collect::<Result<_, _>>()?;
+            TypedAST {
+                typing: type_vars.link(&Type::Union(
+                    variants
+                        .iter()
+                        .map(|variant| variant.typing.clone())
+                        .collect(),
+                )),
+                kind: TypedASTKind::Union(variants),
+                span,
+            }
+        }
     })
 }
 
@@ -456,8 +524,8 @@ fn clean(code: &mut TypedAST, type_vars: &mut TypeTree, content: &str) -> Result
             clean(left, type_vars, content)?;
             clean(right, type_vars, content)?;
         }
-        TypedASTKind::Const(_) => (),
-        TypedASTKind::Tuple(typed_asts) => {
+        TypedASTKind::Const(_) | TypedASTKind::Builtin(_) => (),
+        TypedASTKind::Tuple(typed_asts) | TypedASTKind::Union(typed_asts) => {
             for typed_ast in typed_asts {
                 clean(typed_ast, type_vars, content)?;
             }

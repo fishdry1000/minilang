@@ -1,7 +1,9 @@
 mod algorithm;
 mod error;
+mod ir;
 mod lexer;
 mod parser;
+mod runner;
 mod type_checker;
 use std::fs;
 
@@ -18,6 +20,8 @@ fn main() -> anyhow::Result<()> {
     let typed_ast = type_checker::check(&ast, &content)?;
 
     println!("{typed_ast:#?}");
+    let program = ir::lower(&typed_ast);
+    println!("{}", runner::run(&program)?);
 
     Ok(())
 }
