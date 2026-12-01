@@ -4,7 +4,7 @@ pub use crate::type_checker::Builtin;
 use crate::{
     error::Spanned,
     lexer::Const,
-    type_checker::{TypedAST, TypedASTKind, primitive_type},
+    type_checker::{TypedAst, TypedAstKind, primitive_type},
 };
 
 pub type Expr = Spanned<ExprKind>;
@@ -42,16 +42,16 @@ pub enum ArgumentKind {
     Expr(Expr),
 }
 
-pub fn lower(ast: &TypedAST) -> Expr {
+pub fn lower(ast: &TypedAst) -> Expr {
     let value = match &ast.kind {
-        TypedASTKind::Const(Const::Name(name)) if primitive_type(name).is_none() => {
+        TypedAstKind::Const(Const::Name(name)) if primitive_type(name).is_none() => {
             ExprKind::Name(name.clone())
         }
-        TypedASTKind::Const(value) => ExprKind::Const(value.clone()),
-        TypedASTKind::Builtin(builtin) => ExprKind::Builtin(*builtin),
-        TypedASTKind::Tuple(items) => ExprKind::Tuple(items.iter().map(lower).collect()),
-        TypedASTKind::Union(items) => ExprKind::Union(items.iter().map(lower).collect()),
-        TypedASTKind::Call { left, right } => return lower_call(left, right, ast.span.clone()),
+        TypedAstKind::Const(value) => ExprKind::Const(value.clone()),
+        TypedAstKind::Builtin(builtin) => ExprKind::Builtin(*builtin),
+        TypedAstKind::Tuple(items) => ExprKind::Tuple(items.iter().map(lower).collect()),
+        TypedAstKind::Union(items) => ExprKind::Union(items.iter().map(lower).collect()),
+        TypedAstKind::Call { left, right } => return lower_call(left, right, ast.span.clone()),
     };
     Expr {
         value,
@@ -59,11 +59,11 @@ pub fn lower(ast: &TypedAST) -> Expr {
     }
 }
 
-fn lower_call(function: &TypedAST, argument: &TypedAST, span: Range<usize>) -> Expr {
-    let value = if let TypedASTKind::Tuple(items) = &argument.kind
+fn lower_call(function: &TypedAst, argument: &TypedAst, span: Range<usize>) -> Expr {
+    let value = if let TypedAstKind::Tuple(items) = &argument.kind
         && let [left, right] = items.as_slice()
     {
-        if let TypedASTKind::Builtin(builtin) = function.kind {
+        if let TypedAstKind::Builtin(builtin) = function.kind {
             return match builtin {
                 Builtin::Assign => Expr {
                     value: ExprKind::Assign {

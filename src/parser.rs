@@ -6,14 +6,14 @@ use crate::{
 };
 
 #[derive(Debug, PartialEq)]
-pub enum ASTKind {
-    Call { left: Box<AST>, right: Box<AST> },
+pub enum AstKind {
+    Call { left: Box<Ast>, right: Box<Ast> },
     Const(Const),
-    Tuple(Vec<AST>),
-    Union(Vec<AST>),
+    Tuple(Vec<Ast>),
+    Union(Vec<Ast>),
 }
 
-pub type AST = Spanned<ASTKind>;
+pub type Ast = Spanned<AstKind>;
 
 #[derive(Clone, Copy)]
 struct Sugar {
@@ -27,11 +27,7 @@ enum Combine {
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Separator {
-    Comma,
-    Pipe,
-}
+const UNION_PRIORITY: usize = 2;
 
 fn sugar(name: &str) -> Option<Sugar> {
     Some(match name {
@@ -45,41 +41,41 @@ fn sugar(name: &str) -> Option<Sugar> {
         },
         "->" => Sugar {
             combine: Combine::Right,
-            priority: 2,
+            priority: 3,
         },
         "||" => Sugar {
             combine: Combine::Left,
-            priority: 3,
+            priority: 4,
         },
         "&&" => Sugar {
             combine: Combine::Left,
-            priority: 4,
+            priority: 5,
         },
         "==" | "!=" | "<" | "<=" | ">" | ">=" => Sugar {
             combine: Combine::Left,
-            priority: 5,
+            priority: 6,
         },
         "&" => Sugar {
             combine: Combine::Left,
-            priority: 6,
+            priority: 7,
         },
         "+" | "-" => Sugar {
             combine: Combine::Left,
-            priority: 7,
+            priority: 8,
         },
         "*" | "/" | "%" => Sugar {
             combine: Combine::Left,
-            priority: 8,
+            priority: 9,
         },
         "^" => Sugar {
             combine: Combine::Right,
-            priority: 9,
+            priority: 10,
         },
         _ => return None,
     })
 }
 
-pub fn parse(code: Vec<Token>) -> Result<AST, ParserError> {
+pub fn parse(code: Vec<Token>) -> Result<Ast, ParserError> {
     Parser {
         tokens: code,
         position: 0,
@@ -101,22 +97,18 @@ impl Parser {
         self.tokens.get(self.position + 1)
     }
 
-    fn starts_atom(&self) -> bool {
+    fn starts_atom(token: Option<&Token>) -> bool {
         matches!(
-            self.peek().map(|token| &token.value),
-            Some(TokenKind::Const(_) | TokenKind::Open)
+            token.map(|token| &token.value),
+            Some(TokenKind::Const(_) | TokenKind::Open | TokenKind::Hash)
         )
     }
 
-    fn parse_sequence(&mut self, open: Option<Range<usize>>) -> Result<AST, ParserError> {
-        let mut node = self
-            .parse_separated(Separator::Comma, |parser| {
-                parser.parse_separated(Separator::Pipe, Self::parse_optional_expr)
-            })?
-            .unwrap_or(AST {
-                value: ASTKind::Tuple(Vec::new()),
-                span: 0..0,
-            });
+    fn parse_sequence(&mut self, open: Option<Range<usize>>) -> Result<Ast, ParserError> {
+        let mut node = self.parse_tuple()?.unwrap_or(Ast {
+            value: AstKind::Tuple(Vec::new()),
+            span: 0..0,
+        });
 
         let close = self.peek();
         debug_assert!(close.is_none_or(|token| token.value == TokenKind::Close));
@@ -132,42 +124,22 @@ impl Parser {
         Ok(node)
     }
 
-    fn parse_separated(
-        &mut self,
-        separator: Separator,
-        parse_item: impl Fn(&mut Self) -> Result<Option<AST>, ParserError>,
-    ) -> Result<Option<AST>, ParserError> {
-        let (delimiter, build): (_, fn(Vec<AST>) -> ASTKind) = match separator {
-            Separator::Comma => (TokenKind::Comma, ASTKind::Tuple),
-            Separator::Pipe => (TokenKind::Pipe, ASTKind::Union),
-        };
-        let mut current = parse_item(self)?;
+    fn parse_tuple(&mut self) -> Result<Option<Ast>, ParserError> {
+        let mut current = self.parse_optional_expr()?;
         let mut items = Vec::new();
         let mut span = None;
 
-        while let Some(token) = self.peek().filter(|token| token.value == delimiter) {
+        while let Some(token) = self.peek().filter(|token| token.value == TokenKind::Comma) {
             let delimiter_span = token.span.clone();
             let Some(left) = current.take() else {
                 return Err(ParserError::NothingToSeparate(delimiter_span));
             };
             self.position += 1;
-            let right = parse_item(self)?;
-
-            if separator == Separator::Pipe && right.is_none() {
-                return Err(ParserError::MissingUnionMember(delimiter_span));
-            }
-
-            let is_first_item = span.is_none();
+            let right = self.parse_optional_expr()?;
             span.get_or_insert_with(|| left.span.clone()).end = right
                 .as_ref()
                 .map_or(delimiter_span.end, |node| node.span.end);
-            match left {
-                AST {
-                    value: ASTKind::Union(variants),
-                    ..
-                } if separator == Separator::Pipe && is_first_item => items = variants,
-                _ => items.push(left),
-            }
+            items.push(left);
             current = right;
         }
 
@@ -175,25 +147,46 @@ impl Parser {
             return Ok(current);
         };
         items.extend(current);
-        Ok(Some(AST {
-            value: build(items),
+        Ok(Some(Ast {
+            value: AstKind::Tuple(items),
             span,
         }))
     }
 
-    fn parse_optional_expr(&mut self) -> Result<Option<AST>, ParserError> {
-        if self.starts_atom() {
+    fn parse_optional_expr(&mut self) -> Result<Option<Ast>, ParserError> {
+        if let Some(token) = self.peek().filter(|token| token.value == TokenKind::Pipe) {
+            Err(ParserError::NothingToSeparate(token.span.clone()))
+        } else if Self::starts_atom(self.peek()) {
             Ok(Some(self.parse_expr(0)?))
         } else {
             Ok(None)
         }
     }
 
-    fn parse_expr(&mut self, min_precedence: usize) -> Result<AST, ParserError> {
+    fn parse_expr(&mut self, min_precedence: usize) -> Result<Ast, ParserError> {
         let mut left = self.parse_atom()?;
 
         loop {
-            if let Some(Sugar { combine, priority }) = self.peek_infix() {
+            if let Some(pipe) = self.peek().filter(|token| token.value == TokenKind::Pipe) {
+                if UNION_PRIORITY < min_precedence {
+                    break;
+                }
+                if !Self::starts_atom(self.peek_next()) {
+                    return Err(ParserError::MissingUnionMember(pipe.span.clone()));
+                }
+                self.position += 1;
+                let right = self.parse_expr(UNION_PRIORITY + 1)?;
+                let span = left.span.start..right.span.end;
+                let mut variants = match left.value {
+                    AstKind::Union(variants) => variants,
+                    _ => vec![left],
+                };
+                variants.push(right);
+                left = Ast {
+                    value: AstKind::Union(variants),
+                    span,
+                };
+            } else if let Some(Sugar { combine, priority }) = self.peek_infix() {
                 if priority < min_precedence {
                     break;
                 }
@@ -206,23 +199,23 @@ impl Parser {
                 let right = self.parse_expr(right_precedence)?;
                 let span = left.span.start..right.span.end;
                 left = {
-                    let right = AST {
-                        value: ASTKind::Tuple(vec![left, right]),
+                    let right = Ast {
+                        value: AstKind::Tuple(vec![left, right]),
                         span: span.clone(),
                     };
-                    AST {
-                        value: ASTKind::Call {
+                    Ast {
+                        value: AstKind::Call {
                             left: Box::new(operator),
                             right: Box::new(right),
                         },
                         span,
                     }
                 };
-            } else if self.starts_atom() {
+            } else if Self::starts_atom(self.peek()) {
                 let right = self.parse_atom()?;
                 let span = left.span.start..right.span.end;
-                left = AST {
-                    value: ASTKind::Call {
+                left = Ast {
+                    value: AstKind::Call {
                         left: Box::new(left),
                         right: Box::new(right),
                     },
@@ -245,22 +238,19 @@ impl Parser {
             return None;
         };
         let Sugar { combine, priority } = sugar(name)?;
-        if !matches!(
-            self.peek_next().map(|token| &token.value),
-            Some(TokenKind::Const(_) | TokenKind::Open)
-        ) {
+        if !Self::starts_atom(self.peek_next()) {
             return None;
         }
 
         Some(Sugar { combine, priority })
     }
 
-    fn parse_atom(&mut self) -> Result<AST, ParserError> {
+    fn parse_atom(&mut self) -> Result<Ast, ParserError> {
         let token = self.peek().expect("atom at current position");
         match &token.value {
             TokenKind::Const(value) => {
-                let atom = AST {
-                    value: ASTKind::Const(value.clone()),
+                let atom = Ast {
+                    value: AstKind::Const(value.clone()),
                     span: token.span.clone(),
                 };
                 self.position += 1;
@@ -270,6 +260,24 @@ impl Parser {
                 let open = token.span.clone();
                 self.position += 1;
                 self.parse_sequence(Some(open))
+            }
+            TokenKind::Hash => {
+                let hash = token.span.clone();
+                self.position += 1;
+                if !Self::starts_atom(self.peek()) {
+                    return Err(ParserError::InvalidTagIndex(hash));
+                }
+                let index = self.parse_atom()?;
+                let span = hash.start..index.span.end;
+                let AstKind::Const(Const::Int(index)) = index.value else {
+                    return Err(ParserError::InvalidTagIndex(span));
+                };
+                let index = usize::try_from(index)
+                    .map_err(|_| ParserError::InvalidTagIndex(span.clone()))?;
+                Ok(Ast {
+                    value: AstKind::Const(Const::Tag(index)),
+                    span,
+                })
             }
             _ => unreachable!("only constants and groups are atoms"),
         }
@@ -289,13 +297,13 @@ mod tests {
         Union(Vec<TestAst>),
     }
 
-    impl From<AST> for TestAst {
-        fn from(ast: AST) -> Self {
+    impl From<Ast> for TestAst {
+        fn from(ast: Ast) -> Self {
             match ast.value {
-                ASTKind::Call { left, right } => call((*left).into(), (*right).into()),
-                ASTKind::Const(value) => Self::Const(value),
-                ASTKind::Tuple(items) => Self::Tuple(items.into_iter().map(Self::from).collect()),
-                ASTKind::Union(items) => Self::Union(items.into_iter().map(Self::from).collect()),
+                AstKind::Call { left, right } => call((*left).into(), (*right).into()),
+                AstKind::Const(value) => Self::Const(value),
+                AstKind::Tuple(items) => Self::Tuple(items.into_iter().map(Self::from).collect()),
+                AstKind::Union(items) => Self::Union(items.into_iter().map(Self::from).collect()),
             }
         }
     }
@@ -362,12 +370,12 @@ mod tests {
     fn parse_infix_spans() {
         let ast = parse(lexer::tokenize(" a * (b c)").unwrap()).unwrap();
         assert_eq!(ast.span, 1..10);
-        let ASTKind::Call { left, right } = ast.value else {
+        let AstKind::Call { left, right } = ast.value else {
             panic!("expected an operator call");
         };
         assert_eq!(left.span, 3..4);
         assert_eq!(right.span, 1..10);
-        let ASTKind::Tuple(args) = right.value else {
+        let AstKind::Tuple(args) = right.value else {
             panic!("expected a tuple of operands");
         };
         assert_eq!(args[0].span, 1..2);
@@ -482,6 +490,36 @@ mod tests {
                 name("d")
             ])
         );
+    }
+
+    #[test]
+    fn parse_union_bindings_and_tag_constructors() {
+        assert_eq!(
+            parse_source("Bool = () | ()"),
+            call(
+                name("="),
+                tuple(vec![
+                    name("Bool"),
+                    union(vec![tuple(vec![]), tuple(vec![])])
+                ])
+            ),
+        );
+        for source in ["#1 ()", "# 1 ()", "#(1)()"] {
+            assert_eq!(
+                parse_source(source),
+                call(TestAst::Const(Const::Tag(1)), tuple(vec![]))
+            );
+        }
+        assert_eq!(parse_source("(#1)"), TestAst::Const(Const::Tag(1)));
+        for source in ["#", "#-1", "#1.5", "#(i)"] {
+            assert!(
+                matches!(
+                    parse(lexer::tokenize(source).unwrap()),
+                    Err(ParserError::InvalidTagIndex(_))
+                ),
+                "{source}"
+            );
+        }
     }
 
     #[test]

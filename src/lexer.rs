@@ -10,6 +10,7 @@ pub enum TokenKind {
     Close,
     Comma,
     Pipe,
+    Hash,
     Const(Const),
 }
 
@@ -19,6 +20,7 @@ pub enum Const {
     Float(f64),
     Str(String),
     Name(String),
+    Tag(usize),
 }
 
 const SPLITTERS: &[&str] = &[
@@ -153,6 +155,9 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
                 } else if c == CLOSE_CHAR {
                     eater.step(c.len_utf8());
                     eater.push::<()>(|_| Ok(TokenKind::Close)).unwrap();
+                } else if c == '#' {
+                    eater.step(1);
+                    eater.push::<()>(|_| Ok(TokenKind::Hash)).unwrap();
                 } else if eater.get_left().starts_with(INLINE_COMMENT_STARTER) {
                     eater.status = Status::InlineComment;
                 } else if c.is_ascii_digit() {
@@ -166,7 +171,7 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
             }
             Status::Name => {
                 if c.is_whitespace()
-                    || matches!(c, OPEN_CHAR | CLOSE_CHAR | STR_CHAR)
+                    || matches!(c, OPEN_CHAR | CLOSE_CHAR | STR_CHAR | '#')
                     || eater.get_left().starts_with(INLINE_COMMENT_STARTER)
                 {
                     eater.push_name();

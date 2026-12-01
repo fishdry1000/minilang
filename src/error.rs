@@ -27,21 +27,26 @@ pub enum ParserError {
     NothingToSeparate(Range<usize>),
     #[error("expected a union member after '|': {0:?}")]
     MissingUnionMember(Range<usize>),
+    #[error("expected a nonnegative integer index after '#': {0:?}")]
+    InvalidTagIndex(Range<usize>),
 }
 
 #[derive(Debug, Error)]
 pub enum TypeError {
-    #[error("mismatched type: except: {except:?}, received: {received:?}")]
-    MismatchedTypeError {
-        except: crate::type_checker::TypeUnfolded,
-        received: crate::type_checker::TypeUnfolded,
-    },
+    #[error("mismatched type: expected {expected}, received {received}")]
+    Mismatch { expected: String, received: String },
 
     #[error("invalid binding pattern at {0:?}")]
     InvalidBindingPattern(Range<usize>),
 
     #[error("duplicate binding for '{name}' at {span:?}")]
     DuplicateBinding { name: String, span: Range<usize> },
+
+    #[error("union tag #{index} is outside a union with {variants} branches")]
+    UnionIndexOutOfBounds { index: usize, variants: usize },
+
+    #[error("cannot infer the type of a recursive application")]
+    RecursiveApplication,
 }
 
 #[derive(Debug, Error)]
@@ -54,6 +59,16 @@ pub enum RuntimeError {
 
     #[error("value is not callable at {0:?}")]
     NotCallable(Range<usize>),
+
+    #[error("calling a union requires a tagged argument at {0:?}")]
+    ExpectedUnionTag(Range<usize>),
+
+    #[error("union tag #{index} is outside a union with {variants} branches at {span:?}")]
+    UnionIndexOutOfBounds {
+        index: usize,
+        variants: usize,
+        span: Range<usize>,
+    },
 
     #[error("'{operator}' expects a pair at {span:?}")]
     ExpectedPair {

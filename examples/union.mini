@@ -1,0 +1,11 @@
+Bool = () | (),
+false: Bool = #0 (),
+true: Bool = #1 (),
+if = (b: Bool, t: () -> T, f: () -> T) -> (_0 -> f() | _1 -> t()) b,
+if(true, () -> 1, () -> 0),
+if(false, () -> "yes", () -> "no"),
+
+Option = T -> (() | T),
+or = (a: Option T, b: Option T) -> (_0 -> b | _1 -> a) a,
+or(#0 (), #1 42),
+or(#1 "some", #0 ())

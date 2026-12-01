@@ -39,35 +39,3 @@ impl<T: Hash + Eq + Clone> UnionFind<T> {
         a == b
     }
 }
-
-pub struct BiHashMap<L, R> {
-    lr: HashMap<L, R>,
-    rl: HashMap<R, L>,
-}
-
-impl<L: Hash + Eq + Clone, R: Hash + Eq + Clone> BiHashMap<L, R> {
-    pub fn new() -> Self {
-        Self {
-            lr: HashMap::new(),
-            rl: HashMap::new(),
-        }
-    }
-
-    pub fn bind(&mut self, l: L, r: R) {
-        self.lr.insert(l.clone(), r.clone());
-        self.rl.insert(r, l);
-    }
-
-    pub fn get(&self, l: &L) -> Option<&R> {
-        self.lr.get(l)
-    }
-    pub fn find(&self, r: &R) -> Option<&L> {
-        self.rl.get(r)
-    }
-
-    pub fn rm(&mut self, l: &L) -> Option<R> {
-        self.lr.remove(l).inspect(|r| {
-            self.rl.remove(r);
-        })
-    }
-}

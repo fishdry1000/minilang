@@ -1,17 +1,21 @@
 Type(a -> b) == Type(a) -> Type(b)                      // ok
 Type(f x) == Type(f) Type(x)                            // ok
 Type(a, b, ...) == Type(a), Type(b, ...)                // ok
-// Type(a | b | ...) == Type(a) | Type(b | ...)         //
-// Type(#i a) == #i Type(a)                             //
+Type(a | b | ...) == Type(a) | Type(b) | ...            // ok
+Type(#i a) == #i Type(a)                                // ok
 
-// (f0 | f1 | ... | fn | ...)(#n x) == fn x             //
-// x -> a | y -> a == (x | y) -> a                      //
+(f0 | f1 | ... | fn | ...)(#n x) == fn x                 // ok
+x -> a | y -> a == (x | y) -> a                         // ok
 a -> b == x -> y <=> a == x && b == y                   // ok
 a, b, ... == x, y, ... <=> a == x && b, ... == y, ...   // ok
-// a | b == x | y <=> a == x && b == y                  // ok
+a | b == x | y <=> a == x && b == y                     // ok
 
 #: Int -> (x -> ...)
 a: T == (T -> a) Type(a)
+
+// 可运行的 Bool 和 Option 示例见 examples/union.mini，用 cargo run -- examples/union.mini 执行。
+// 程序用 = 绑定名字，下面的 == 和 Type(...) 用于描述推导。
+// 标签从 0 开始，# 后的编号是整数字面量。带注解的单个形参写作 (x: T) -> body。
 
 ====================================
 
