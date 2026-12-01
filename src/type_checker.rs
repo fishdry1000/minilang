@@ -1,4 +1,4 @@
-use std::{hash::Hash, ops::Range, sync::atomic::AtomicUsize};
+use std::{collections::HashSet, hash::Hash, ops::Range, sync::atomic::AtomicUsize};
 
 use crate::{
     algorithm::{BiHashMap, UnionFind},
@@ -6,6 +6,35 @@ use crate::{
     lexer::Const,
     parser::{AST, ASTKind},
 };
+
+macro_rules! type_var {
+    ($type_vars:expr, [$($i:ident),*], $($tt:tt)+) => {{
+        $(let $i = TypeVar::new_type_var();)+
+        type_var!($type_vars, $($tt)*)
+    }};
+    ($type_vars:expr, $from:tt -> $to:tt) => {{
+        let from = type_var!($type_vars, $from);
+        let to = type_var!($type_vars, $to);
+        $type_vars.link(&Type::Arrow { from, to }).unwrap()
+    }};
+    ($type_vars:expr, $left:tt <- $right:tt) => {{
+        let left = type_var!($type_vars, $left);
+        let right = type_var!($type_vars, $right);
+        $type_vars.link(&Type::Call { left, right }).unwrap()
+    }};
+    ($type_vars:expr, ($($element:tt),*)) => {{
+        let mut vec = Vec::new();
+        $(vec.push(type_var!($type_vars, $element));)*
+        $type_vars.link(&Type::Tuple(vec)).unwrap()
+    }};
+    ($type_vars:expr, [[$t:expr]]) => {{ $t.clone() }};
+    ($type_vars:expr, [$i:ident]) => {{ $type_vars.link(&Type::Const($i.clone())).unwrap() }};
+    ($type_vars:expr, {$($t:tt)+}) => {{
+        let t = type_var!($type_vars, $($t)+);
+        $type_vars.link(&Type::Type(t.clone())).unwrap()
+    }};
+    ($type_vars:expr, $t:ident) => {{ $type_vars.link(&Type::Const(TypeVar::$t)).unwrap() }};
+}
 
 #[derive(Debug)]
 pub struct TypedAST {
@@ -28,11 +57,64 @@ pub enum TypedASTKind {
 #[derive(Debug, PartialEq, Eq, Clone, Hash)]
 pub enum Type {
     Call { left: TypeVar, right: TypeVar },
-    Transfer { from: TypeVar, to: TypeVar },
+    Arrow { from: TypeVar, to: TypeVar },
     Const(TypeVar),
     Type(TypeVar),
     Tuple(Vec<TypeVar>),
     Union(Vec<TypeVar>),
+}
+
+#[derive(Debug)]
+
+pub enum TypeUnfolded {
+    Call {
+        left: Box<TypeUnfolded>,
+        right: Box<TypeUnfolded>,
+    },
+    Arrow {
+        from: Box<TypeUnfolded>,
+        to: Box<TypeUnfolded>,
+    },
+    Const(TypeVar),
+    Type(Box<TypeUnfolded>),
+    Tuple(Vec<TypeUnfolded>),
+    Union(Vec<TypeUnfolded>),
+}
+
+impl TypeUnfolded {
+    fn from(v: &TypeVar, type_vars: &mut TypeTree) -> Self {
+        Self::from0(v, type_vars, &mut HashSet::new())
+    }
+
+    fn from0(v: &TypeVar, type_vars: &mut TypeTree, reached: &mut HashSet<TypeVar>) -> Self {
+        if reached.contains(&v) {
+            return Self::Const(v.clone());
+        }
+        let t = &type_vars.get(&v);
+        reached.insert(v.clone());
+        match t {
+            Type::Call { left, right } => Self::Call {
+                left: Box::new(Self::from0(left, type_vars, reached)),
+                right: Box::new(Self::from0(right, type_vars, reached)),
+            },
+            Type::Arrow { from, to } => Self::Arrow {
+                from: Box::new(Self::from0(from, type_vars, reached)),
+                to: Box::new(Self::from0(to, type_vars, reached)),
+            },
+            Type::Const(type_var) => Self::Const(type_var.clone()),
+            Type::Type(type_var) => Self::Type(Box::new(Self::from0(type_var, type_vars, reached))),
+            Type::Tuple(vs) => Self::Tuple(
+                vs.iter()
+                    .map(|v| Self::from0(v, type_vars, reached))
+                    .collect(),
+            ),
+            Type::Union(vs) => Self::Union(
+                vs.iter()
+                    .map(|v| Self::from0(v, type_vars, reached))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -50,34 +132,11 @@ impl TypeVar {
     }
 }
 
-pub fn check(code: &AST) -> Result<TypedAST, TypeError> {
+pub fn check(code: &AST, content: &str) -> Result<TypedAST, TypeError> {
     let mut ts = TypeTree::new();
     let mut tree = build(code, &mut ts)?;
-    clean(&mut tree, &mut ts);
+    clean(&mut tree, &mut ts, content);
     Ok(tree)
-}
-
-fn get_type(name: &str, type_vars: &mut TypeTree) -> TypeVar {
-    match name {
-        "*" => {
-            let from = type_vars
-                .link(&Type::Tuple(vec![TypeVar::Int, TypeVar::Int]))
-                .unwrap();
-            let to = type_vars.link(&Type::Const(TypeVar::Int)).unwrap();
-            type_vars.link(&Type::Transfer { from, to }).unwrap()
-        }
-        "=" => {
-            let v = type_vars
-                .link(&Type::Const(TypeVar::new_type_var()))
-                .unwrap();
-            let from = type_vars.link(&Type::Tuple(vec![v.clone(), v])).unwrap();
-            let to = type_vars.link(&&Type::Tuple(vec![])).unwrap();
-            type_vars.link(&Type::Transfer { from, to }).unwrap()
-        }
-        _ => type_vars
-            .link(&Type::Const(TypeVar::new_type_var()))
-            .unwrap(),
-    }
 }
 
 struct TypeTree {
@@ -94,14 +153,47 @@ impl TypeTree {
     }
 
     fn link(&mut self, new: &Type) -> Result<TypeVar, TypeError> {
-        if let Type::Call { left, right } = new {
-            let left = self.get(left);
-            if let Type::Transfer { from, to } = left.clone() {
-                self.union(&from, right)?;
-                return Ok(to);
+        Ok(match self.find(new) {
+            Some(x) => x,
+            None => {
+                let res = self.new_binding(new);
+                match new {
+                    Type::Call { left, right } => {
+                        let left = self.get(left);
+                        if let Type::Arrow { from, to } = &left {
+                            self.union(from, right)?;
+                            self.union(&res, to)?;
+                        }
+                    }
+                    Type::Type(v) => {
+                        let t = self.get(v);
+                        match &t {
+                            Type::Call { left, right } => {
+                                let v = type_var!(self, {[[left]]} <- {[[right]]});
+                                self.union(&res, &v)?;
+                            }
+                            Type::Arrow { from, to } => {
+                                let v = type_var!(self, {[[from]]} -> {[[to]]});
+                                self.union(&res, &v)?;
+                            }
+                            Type::Tuple(type_vars) => {
+                                let v = type_vars
+                                    .iter()
+                                    .cloned()
+                                    .map(|v| type_var!(self, { [[v]] }))
+                                    .collect();
+                                let v = self.link(&Type::Tuple(v)).unwrap();
+                                self.union(&res, &v)?;
+                            }
+                            Type::Union(type_vars) => todo!(),
+                            _ => (),
+                        }
+                    }
+                    _ => (),
+                };
+                res
             }
-        }
-        Ok(self.find_or_new(new))
+        })
     }
 
     fn new_binding(&mut self, t: &Type) -> TypeVar {
@@ -125,17 +217,13 @@ impl TypeTree {
         self.type_vars.find(&normalized).cloned()
     }
 
-    fn find_or_new(&mut self, t: &Type) -> TypeVar {
-        self.find(t).unwrap_or_else(|| self.new_binding(t))
-    }
-
     fn normalize(&mut self, t: &Type) -> Type {
         match t {
             Type::Call { left, right } => Type::Call {
                 left: self.union_find.find(left),
                 right: self.union_find.find(right),
             },
-            Type::Transfer { from, to } => Type::Transfer {
+            Type::Arrow { from, to } => Type::Arrow {
                 from: self.union_find.find(from),
                 to: self.union_find.find(to),
             },
@@ -153,14 +241,19 @@ impl TypeTree {
     fn union(&mut self, va: &TypeVar, vb: &TypeVar) -> Result<TypeVar, TypeError> {
         let a = self.get(va);
         let b = self.get(vb);
+        let ua = TypeUnfolded::from(va, self);
+        let ub = TypeUnfolded::from(vb, self);
+        println!("{ua:#?} == {ub:#?}");
         let mut swap = false;
         match (&a, &b) {
+            (Type::Const(TypeVar::TypeVar(_)), _) => (),
+            (_, Type::Const(TypeVar::TypeVar(_))) => swap = true,
             (
-                Type::Transfer {
+                Type::Arrow {
                     from: from_a,
                     to: to_a,
                 },
-                Type::Transfer {
+                Type::Arrow {
                     from: from_b,
                     to: to_b,
                 },
@@ -170,14 +263,7 @@ impl TypeTree {
             }
             (Type::Const(type_var_a), Type::Const(type_var_b))
                 if std::mem::discriminant(&self.union_find.find(type_var_a))
-                    == std::mem::discriminant(&self.union_find.find(type_var_b))
-                    || matches!(type_var_a, TypeVar::TypeVar(_))
-                    || matches!(type_var_b, TypeVar::TypeVar(_)) =>
-            {
-                if matches!(type_var_b, TypeVar::TypeVar(_)) {
-                    swap = true
-                }
-            }
+                    == std::mem::discriminant(&self.union_find.find(type_var_b)) => {}
             (Type::Tuple(type_vars_a), Type::Tuple(type_vars_b))
                 if type_vars_a.len() == type_vars_b.len() =>
             {
@@ -185,9 +271,10 @@ impl TypeTree {
                     self.union(&type_vars_a[i], &type_vars_b[i])?;
                 }
             }
+            (Type::Type(v), t) | (t, Type::Type(v)) => (),
             _ => Err(TypeError::MismatchedTypeError {
-                except: a,
-                received: b,
+                except: TypeUnfolded::from(va, self),
+                received: TypeUnfolded::from(vb, self),
             })?,
         }
         let v = if swap {
@@ -204,18 +291,28 @@ impl TypeTree {
     }
 }
 
+fn get_const_type(c: &Const, type_vars: &mut TypeTree) -> TypeVar {
+    match c {
+        Const::Int(_) => type_var!(type_vars, Int),
+        Const::Float(_) => type_var!(type_vars, Float),
+        Const::Str(_) => type_var!(type_vars, Str),
+        Const::Name(name) => match name as &str {
+            "*" => type_var!(type_vars, (Int, Int) -> Int),
+            "=" => type_var!(type_vars, [t], ([t], [t]) -> [t]),
+            ":" => type_var!(type_vars, [t], ([t], {[t]}) -> [t]),
+            "Int" => type_var!(type_vars, { Int }),
+            _ => type_var!(type_vars, [t], [t]),
+        },
+    }
+}
+
 fn build(code: &AST, type_vars: &mut TypeTree) -> Result<TypedAST, TypeError> {
     let AST { span, value } = code;
     let span = span.clone();
     Ok(match value {
-        ASTKind::Const(sct) => TypedAST {
-            kind: TypedASTKind::Const(sct.clone()),
-            typing: match sct {
-                Const::Int(_) => TypeVar::Int,
-                Const::Float(_) => TypeVar::Float,
-                Const::Str(_) => TypeVar::Str,
-                Const::Name(name) => get_type(name, type_vars),
-            },
+        ASTKind::Const(c) => TypedAST {
+            kind: TypedASTKind::Const(c.clone()),
+            typing: get_const_type(c, type_vars),
             span,
         },
         ASTKind::Call { left, right } => {
@@ -250,7 +347,7 @@ fn build(code: &AST, type_vars: &mut TypeTree) -> Result<TypedAST, TypeError> {
     })
 }
 
-fn clean(code: &mut TypedAST, type_vars: &mut TypeTree) {
+fn clean(code: &mut TypedAST, type_vars: &mut TypeTree, content: &str) {
     let TypedAST {
         typing,
         kind,
@@ -258,13 +355,18 @@ fn clean(code: &mut TypedAST, type_vars: &mut TypeTree) {
     } = code;
     match kind {
         TypedASTKind::Call { left, right } => {
-            clean(left, type_vars);
-            clean(right, type_vars);
+            clean(left, type_vars, content);
+            clean(right, type_vars, content);
         }
         TypedASTKind::Const(_) => (),
         TypedASTKind::Tuple(typed_asts) => {
-            typed_asts.iter_mut().for_each(|t| clean(t, type_vars));
+            typed_asts
+                .iter_mut()
+                .for_each(|t| clean(t, type_vars, content));
         }
     }
     *typing = type_vars.union_find.find(typing);
+    let x = &content[_span.start.._span.end];
+    let u = TypeUnfolded::from(typing, type_vars);
+    println!("{x}: {u:?}")
 }

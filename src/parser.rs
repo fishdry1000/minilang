@@ -39,33 +39,41 @@ fn sugar(name: &str) -> Option<Sugar> {
             combine: Combine::Right,
             priority: 0,
         },
-        "||" => Sugar {
-            combine: Combine::Left,
+        ":" => Sugar {
+            combine: Combine::Right,
             priority: 1,
         },
-        "&&" => Sugar {
-            combine: Combine::Left,
+        "->" => Sugar {
+            combine: Combine::Right,
             priority: 2,
         },
-        "==" | "!=" | "<" | "<=" | ">" | ">=" => Sugar {
+        "||" => Sugar {
             combine: Combine::Left,
             priority: 3,
         },
-        "&" => Sugar {
+        "&&" => Sugar {
             combine: Combine::Left,
             priority: 4,
         },
-        "+" | "-" => Sugar {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => Sugar {
             combine: Combine::Left,
             priority: 5,
         },
-        "*" | "/" | "%" => Sugar {
+        "&" => Sugar {
             combine: Combine::Left,
             priority: 6,
         },
+        "+" | "-" => Sugar {
+            combine: Combine::Left,
+            priority: 7,
+        },
+        "*" | "/" | "%" => Sugar {
+            combine: Combine::Left,
+            priority: 8,
+        },
         "^" => Sugar {
             combine: Combine::Right,
-            priority: 7,
+            priority: 9,
         },
         _ => return None,
     })

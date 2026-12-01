@@ -15,7 +15,7 @@ fn main() -> anyhow::Result<()> {
     println!("{ast:?}");
     println!("================================================");
 
-    let typed_ast = type_checker::check(&ast)?;
+    let typed_ast = type_checker::check(&ast, &content)?;
 
     println!("{typed_ast:#?}");
 

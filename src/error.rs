@@ -33,7 +33,7 @@ pub enum ParserError {
 pub enum TypeError {
     #[error("mismatched type: except: {except:?}, received: {received:?}")]
     MismatchedTypeError {
-        except: crate::type_checker::Type,
-        received: crate::type_checker::Type,
+        except: crate::type_checker::TypeUnfolded,
+        received: crate::type_checker::TypeUnfolded,
     },
 }
