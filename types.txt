@@ -4,8 +4,6 @@ Type(a, b, ...) == Type(a), Type(b, ...)                // ok
 // Type(a | b | ...) == Type(a) | Type(b | ...)         //
 // Type(#i a) == #i Type(a)                             //
 
-(x -> f x) a == f a <=> Type(x) == Type(a)              // ok
-(a -> b) a == b                                         // 
 // (f0 | f1 | ... | fn | ...)(#n x) == fn x             //
 // x -> a | y -> a == (x | y) -> a                      //
 a -> b == x -> y <=> a == x && b == y                   // ok
