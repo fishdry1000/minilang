@@ -22,10 +22,19 @@ macro_rules! type_var {
         let right = type_var!($type_vars, $right);
         $type_vars.link(&Type::Call { left, right })
     }};
-    ($type_vars:expr, ($($element:tt),*)) => {{
+    ($type_vars:expr, ()) => {{ $type_vars.link(&Type::Tuple(Vec::new())) }};
+    ($type_vars:expr, ($element:tt,)) => {{
+        let element = type_var!($type_vars, $element);
+        $type_vars.link(&Type::Tuple(vec![element]))
+    }};
+    ($type_vars:expr, ($first:tt, $($rest:tt),+ $(,)?)) => {{
         let mut vec = Vec::new();
-        $(vec.push(type_var!($type_vars, $element));)*
+        vec.push(type_var!($type_vars, $first));
+        $(vec.push(type_var!($type_vars, $rest));)+
         $type_vars.link(&Type::Tuple(vec))
+    }};
+    ($type_vars:expr, ($($grouped:tt)+)) => {{
+        type_var!($type_vars, $($grouped)+)
     }};
     ($type_vars:expr, [[$t:expr]]) => {{ $t.clone() }};
     ($type_vars:expr, [$i:ident]) => {{ $type_vars.link(&Type::Const($i.clone())) }};
@@ -387,6 +396,7 @@ fn get_const_type(c: &Const, type_vars: &mut TypeTree) -> TypeVar {
             "*" => type_var!(type_vars, (Int, Int) -> Int),
             "=" => type_var!(type_vars, [t], ([t], [t]) -> [t]),
             ":" => type_var!(type_vars, [t], ([t], {[t]}) -> [t]),
+            "->" => type_var!(type_vars, [t, r], ([t], [r]) -> ([t] -> [r])),
             "Int" => type_var!(type_vars, { Int }),
             "Str" => type_var!(type_vars, { Str }),
             _ => type_var!(type_vars, [t], [t]),
@@ -524,7 +534,7 @@ mod tests {
     fn unify_allows_recursive_type() {
         let mut type_tree = TypeTree::new();
         let variable = type_var!(type_tree, [variable], [variable]);
-        let tuple = type_var!(type_tree, ([[variable]]));
+        let tuple = type_var!(type_tree, ([[variable]],));
         assert!(type_tree.unify(&variable, &tuple).is_ok());
     }
 
