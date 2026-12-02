@@ -15,10 +15,10 @@ add(a, b) // 3
 ```
 
 ```mini
-Point = Int, Int
-x = 2, 4
-y = 3, 5
-dot = (x: Point, y: Point) -> x 0 * y 0 + x 1 * y 1
+Point = struct$(x: Int, y: Int)
+x = Point(2, 4)
+y = Point(3, 5)
+dot = (Point(ax = x, ay = y), Point(bx = x, by = y)) -> ax * bx + ay * by
 dot(x, y) // 26
 ```
 

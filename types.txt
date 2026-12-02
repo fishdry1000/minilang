@@ -1,4 +1,4 @@
-Type(a -> b) == Type(a) -> Type(b)                      // ok
+Type($(a: T) -> b) == T -> Type(b)                      // ok
 Type(f x) == Type(f) Type(x)                            // ok
 Type(a, b, ...) == Type(a), Type(b, ...)                // ok
 // Type(a | b | ...) == Type(a) | Type(b | ...)         //
@@ -10,7 +10,7 @@ a -> b == x -> y <=> a == x && b == y                   // ok
 a, b, ... == x, y, ... <=> a == x && b, ... == y, ...   // ok
 // a | b == x | y <=> a == x && b == y                  // ok
 
-#: Int -> (x -> ...)
+#: Int -> (x -> ???)
 a: T == (T -> a) Type(a)
 
 ====================================
