@@ -36,6 +36,16 @@ pub enum TypeError {
         except: crate::type_checker::TypeUnfolded,
         received: crate::type_checker::TypeUnfolded,
     },
+}
+
+#[derive(Debug, Error)]
+pub enum CompileError {
     #[error("pattern error")]
     PatternError,
+    #[error("mismatched type: received: {received:?}")]
+    UnexpectTypeError { received: crate::parser::ASTKind },
+    #[error("name not bound: {0}")]
+    NameNotBound(String),
+    #[error("not callable: ")]
+    NotCallable,
 }

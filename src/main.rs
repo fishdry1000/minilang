@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
 
     let compiled = compiler::compile(ast)?;
 
-    println!("{compiled:?}");
+    println!("{compiled}");
 
     // let typed_ast = type_checker::check(&ast, &content)?;
 
