@@ -1,3 +1,6 @@
 // a: (Str, Int) = ("Str", 2),
-a = x -> 1,
-a()
+apply = (f, x) -> f(x),
+inc = n -> n + 1,
+apply(inc, 41),
+a = 1,
+apply(n -> n + a, 40)

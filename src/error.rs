@@ -2,6 +2,8 @@ use std::ops::Range;
 
 use thiserror::Error;
 
+use crate::compiler::CompilableAST;
+
 #[derive(Debug, PartialEq)]
 pub struct Spanned<T> {
     pub value: T,
@@ -46,6 +48,6 @@ pub enum CompileError {
     UnexpectTypeError { received: crate::parser::ASTKind },
     #[error("name not bound: {0}")]
     NameNotBound(String),
-    #[error("not callable: ")]
-    NotCallable,
+    #[error("not callable")]
+    NotCallable(CompilableAST),
 }

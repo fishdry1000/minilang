@@ -6,6 +6,7 @@ dot = $(Point(ax = x, ay = y), Point(bx = x, by = y)) -> ax * bx + ay * by,
 dot(x, y) // 26
 
 dot:
+    unpack // captures
     unpack
     unpack
     store 1
@@ -31,4 +32,6 @@ main:
     pack 2
     store 2
     pack 2
-    call dot
+    pack 0
+    push fn dot
+    call
