@@ -1,4 +1,5 @@
 mod algorithm;
+mod compiler;
 mod error;
 mod lexer;
 mod parser;

@@ -36,4 +36,6 @@ pub enum TypeError {
         except: crate::type_checker::TypeUnfolded,
         received: crate::type_checker::TypeUnfolded,
     },
+    #[error("pattern error")]
+    PatternError,
 }

@@ -1,8 +1,9 @@
 Type($(a: T) -> b) == T -> Type(b)                      // ok
-Type(f x) == Type(f) Type(x)                            // ok
+Type((f: (T -> R)) x) == R                              // ok
 Type(a, b, ...) == Type(a), Type(b, ...)                // ok
 // Type(a | b | ...) == Type(a) | Type(b | ...)         //
 // Type(#i a) == #i Type(a)                             //
+Type($a) = PATTERN(Type(a), $a)
 
 // (f0 | f1 | ... | fn | ...)(#n x) == fn x             //
 // x -> a | y -> a == (x | y) -> a                      //
@@ -45,6 +46,12 @@ Vec == (T, n) -> Repeat(T, n)
 (1, 2, 3, 4): Vec(Int, 4)
 => Type(1, 2, 3, 4) == Vec(Int, 4)
 => Int, Int, Int, Int == Int, Int, Int, Int
+
+p = $(a: Int, b: Int)
+=> Type(p) == PATTERN((Int, Int), $(a: Int, b: Int))
+p = (1, 3)
+=> ($a = 1, $b = 3)
+
 
 x = #0 42
 => Type(#0 42) == #0 Int
