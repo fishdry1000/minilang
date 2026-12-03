@@ -10,7 +10,8 @@ enum Code {}
 
 type ByteCode = HashMap<String, Code>;
 
-enum RunnableAST {
+#[derive(Debug)]
+pub enum RunnableAST {
     Call { left: Box<Self>, right: Box<Self> },
     Transform { from: Pattern, to: Box<Self> },
     Const(Const),
@@ -19,12 +20,15 @@ enum RunnableAST {
     Bind { pattern: Pattern, value: Box<Self> },
 }
 
-enum Pattern {
+#[derive(Debug)]
+pub enum Pattern {
     Tuple(Vec<Self>),
     Name(String),
 }
 
-fn compile(code: AST) {}
+pub fn compile(code: AST) -> Result<RunnableAST, TypeError> {
+    build(code)
+}
 
 fn build_pattern(code: AST) -> Result<Pattern, TypeError> {
     Ok(match code.value {
@@ -44,15 +48,41 @@ fn get_builtins(
     code: AST,
     default: impl FnOnce(AST) -> Result<RunnableAST, TypeError>,
 ) -> Result<RunnableAST, TypeError> {
-    match code {
-        AST {
-            value: ASTKind::Call { left, right },
-            ..
-        } if matches!(&left.value, ASTKind::Const(Const::Name(name)) if name == "$") => {
-            build_pattern(*right).map(RunnableAST::Pattern)
+    let ASTKind::Call { left, right } = code.value else {
+        return default(code);
+    };
+
+    if let ASTKind::Const(Const::Name(name)) = &left.value {
+        match name.as_str() {
+            "$" => return build_pattern(*right).map(RunnableAST::Pattern),
+            "->" => match right.value {
+                ASTKind::Tuple(vec) if vec.len() == 2 => {
+                    let [from, to] = vec.try_into().unwrap();
+                    return Ok(RunnableAST::Transform {
+                        from: build_pattern(from)?,
+                        to: Box::new(build(to)?),
+                    });
+                }
+                _ => return Err(TypeError::PatternError),
+            },
+            "=" => match right.value {
+                ASTKind::Tuple(vec) if vec.len() == 2 => {
+                    let [left, right] = vec.try_into().unwrap();
+                    return Ok(RunnableAST::Bind {
+                        pattern: build_pattern(left)?,
+                        value: Box::new(build(right)?),
+                    });
+                }
+                _ => return Err(TypeError::PatternError),
+            },
+            _ => {}
         }
-        code => default(code),
     }
+
+    default(AST {
+        value: ASTKind::Call { left, right },
+        span: code.span,
+    })
 }
 
 fn build(code: AST) -> Result<RunnableAST, TypeError> {
