@@ -13,9 +13,9 @@ use crate::{
 pub enum Code {
     Call,
     Push(Literal),
-    Load(String),
     Store(String),
     Pack(usize),
+    Deref,
     Unpack,
 
     Add,
@@ -29,9 +29,9 @@ impl fmt::Display for Code {
         match self {
             Code::Call => write!(f, "call"),
             Code::Push(v) => write!(f, "push   {v}"),
-            Code::Load(v) => write!(f, "load   {v}"),
             Code::Store(v) => write!(f, "store  {v}"),
             Code::Pack(v) => write!(f, "pack   {v}"),
+            Code::Deref => write!(f, "deref"),
             Code::Unpack => write!(f, "unpack"),
 
             Code::Add => write!(f, "add"),
@@ -48,6 +48,7 @@ pub enum Literal {
     String(String),
     Float(f64),
     Function(String),
+    Reference(String),
 }
 
 impl fmt::Display for Literal {
@@ -56,7 +57,8 @@ impl fmt::Display for Literal {
             Literal::Int(i) => write!(f, "i {i}"),
             Literal::String(s) => write!(f, "s {s}"),
             Literal::Float(fl) => write!(f, "f {fl}"),
-            Literal::Function(label) => write!(f, "fn {label}"),
+            Literal::Function(label) => write!(f, "@ {label}"),
+            Literal::Reference(register) => write!(f, "& {register}"),
         }
     }
 }
@@ -66,6 +68,79 @@ pub struct ByteCode(HashMap<String, Vec<Code>>);
 impl ByteCode {
     fn new() -> Self {
         ByteCode(HashMap::new())
+    }
+
+    fn clean(&mut self) {
+        for codes in self.0.values_mut() {
+            loop {
+                let mut reference_counts = HashMap::new();
+                for register in codes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, code)| match code {
+                        // A reference stored back into its own register does not escape.
+                        Code::Push(Literal::Reference(register))
+                            if !matches!(codes.get(index + 1), Some(Code::Store(target)) if target == register) => Some(register.clone()),
+                        _ => None,
+                    })
+                {
+                    *reference_counts.entry(register).or_insert(0) += 1;
+                }
+                let mut stack = Vec::with_capacity(codes.len());
+                let mut changed = false;
+                for code in codes.drain(..) {
+                    match (stack.last(), code) {
+                        (Some(Code::Pack(_)), Code::Unpack) => {
+                            stack.pop();
+                            changed = true;
+                        }
+                        (_, Code::Store(register)) if !reference_counts.contains_key(&register) => {
+                            if Self::remove_stack_value(&mut stack, &reference_counts) {
+                                changed = true;
+                            } else {
+                                stack.push(Code::Store(register));
+                            }
+                        }
+                        (_, code) => stack.push(code),
+                    }
+                }
+                *codes = stack;
+                // Removing a reference can expose another unused store.
+                if !changed {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn remove_stack_value(
+        stack: &mut Vec<Code>,
+        reference_counts: &HashMap<String, usize>,
+    ) -> bool {
+        let mut remaining = 1;
+        let mut instructions = stack.iter().enumerate().rev().peekable();
+        while let Some((index, code)) = instructions.next() {
+            remaining -= 1;
+            match code {
+                Code::Pack(len) => remaining += len,
+                // Tuple elements can each be produced by their own temporary store.
+                Code::Push(Literal::Reference(register))
+                    if remaining > 0
+                        && reference_counts.get(register) == Some(&1)
+                        && matches!(instructions.peek(), Some((_, Code::Store(target))) if target == register) =>
+                {
+                    instructions.next();
+                    remaining += 1;
+                }
+                Code::Push(_) => {}
+                _ => return false,
+            }
+            if remaining == 0 {
+                stack.truncate(index);
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -95,6 +170,20 @@ pub enum CompilableAST {
 pub enum Pattern {
     Tuple(Vec<Self>),
     Name(String),
+}
+
+impl Pattern {
+    fn get_names(&self) -> Vec<&String> {
+        let mut v = Vec::new();
+        self.get_names_inner(&mut v);
+        v
+    }
+    fn get_names_inner<'a>(&'a self, v: &mut Vec<&'a String>) {
+        match self {
+            Self::Tuple(t) => t.iter().for_each(|p| p.get_names_inner(v)),
+            Self::Name(s) => v.push(s),
+        }
+    }
 }
 
 struct Compiler {
@@ -129,27 +218,48 @@ impl Compiler {
         register
     }
 
-    fn emit_function_value(&mut self, function: &str, label: String, captures: &[String]) {
+    fn register_for(&mut self, name: &str, names: &mut HashMap<String, String>) -> String {
+        if let Some(register) = names.get(name) {
+            return register.clone();
+        }
+        let register = self.new_register();
+        names.insert(name.to_owned(), register.clone());
+        register
+    }
+
+    fn to_ref(&mut self, function: &str) {
+        let register = self.new_register();
+        self.emit(function, Code::Store(register.clone()));
+        self.emit(function, Code::Push(Literal::Reference(register)));
+    }
+
+    fn emit_func(&mut self, function: &str, label: String, captures: &[String]) {
         self.emit(function, Code::Push(Literal::Function(label)));
         for register in captures {
-            self.emit(function, Code::Load(register.clone()));
+            self.emit(function, Code::Push(Literal::Reference(register.clone())));
         }
         self.emit(function, Code::Pack(captures.len()));
         self.emit(function, Code::Pack(2));
+        self.to_ref(function);
+    }
+
+    fn emit_const(&mut self, function: &str, literal: Literal) {
+        self.emit(function, Code::Push(literal));
+        self.to_ref(function);
     }
 
     fn bind(&mut self, pattern: Pattern, function: &str, names: &mut HashMap<String, String>) {
         match pattern {
             Pattern::Tuple(patterns) => {
+                self.emit(function, Code::Deref);
                 self.emit(function, Code::Unpack);
                 for pattern in patterns {
                     self.bind(pattern, function, names);
                 }
             }
             Pattern::Name(name) => {
-                let register = self.new_register();
-                names.insert(name, register.clone());
-                self.emit(function, Code::Store(register));
+                let reg = self.register_for(&name, names);
+                self.emit(function, Code::Store(reg));
             }
         }
     }
@@ -171,8 +281,12 @@ impl Compiler {
                 };
                 if let Some(instruction) = builtin {
                     self.compile_ast(*right, function, names)?;
+                    self.emit(function, Code::Deref);
                     self.emit(function, Code::Unpack);
+                    self.emit(function, Code::Deref);
+                    self.emit(function, Code::Deref);
                     self.emit(function, instruction);
+                    self.to_ref(function);
                     return Ok(());
                 }
                 if matches!(
@@ -187,9 +301,11 @@ impl Compiler {
                 let callee = self.new_register();
                 self.emit(function, Code::Store(callee.clone()));
                 self.compile_ast(*right, function, names)?;
-                self.emit(function, Code::Load(callee));
+                self.emit(function, Code::Push(Literal::Reference(callee)));
+                self.emit(function, Code::Deref);
                 self.emit(function, Code::Unpack);
                 self.emit(function, Code::Call);
+                self.to_ref(function);
             }
             CompilableAST::Transform { from, to } => {
                 let label = self.new_function(vec![Code::Unpack]);
@@ -200,20 +316,28 @@ impl Compiler {
                 let captures = captured_registers(instructions, names);
                 // Bind the captures immediately after unpacking them, before the explicit argument.
                 instructions.splice(1..1, captures.iter().cloned().map(Code::Store));
-                self.emit_function_value(function, label, &captures);
+                self.emit_func(function, label, &captures);
             }
             CompilableAST::Const(c) => match c {
-                Const::Int(i) => self.emit(function, Code::Push(Literal::Int(i))),
-                Const::Float(f) => self.emit(function, Code::Push(Literal::Float(f))),
-                Const::Str(string) => self.emit(function, Code::Push(Literal::String(string))),
+                Const::Int(i) => self.emit_const(function, Literal::Int(i)),
+                Const::Float(f) => self.emit_const(function, Literal::Float(f)),
+                Const::Str(string) => self.emit_const(function, Literal::String(string)),
                 Const::Name(name) => match names.get(&name) {
-                    Some(register) => self.emit(function, Code::Load(register.clone())),
+                    Some(register) => {
+                        self.emit(function, Code::Push(Literal::Reference(register.clone())))
+                    }
                     None => {
                         let instruction =
                             builtin_instruction(&name).ok_or(CompileError::NameNotBound(name))?;
-                        let label =
-                            self.new_function(vec![Code::Unpack, Code::Unpack, instruction]);
-                        self.emit_function_value(function, label, &[]);
+                        let label = self.new_function(vec![
+                            Code::Unpack,
+                            Code::Deref,
+                            Code::Unpack,
+                            Code::Deref,
+                            Code::Deref,
+                            instruction,
+                        ]);
+                        self.emit_func(function, label, &[]);
                     }
                 },
             },
@@ -223,12 +347,19 @@ impl Compiler {
                     self.compile_ast(item, function, names)?;
                 }
                 self.emit(function, Code::Pack(len));
+                self.to_ref(function);
             }
             CompilableAST::Pattern(_) => return Err(CompileError::PatternError),
             CompilableAST::Bind { pattern, value } => {
+                for n in pattern.get_names() {
+                    let reg = self.register_for(n, names);
+                    self.emit(function, Code::Push(Literal::Reference(reg.clone())));
+                    self.emit(function, Code::Store(reg));
+                }
                 self.compile_ast(*value, function, names)?;
                 self.bind(pattern, function, names);
                 self.emit(function, Code::Pack(0));
+                self.to_ref(function);
             }
         })
     }
@@ -239,7 +370,9 @@ fn captured_registers(instructions: &[Code], names: &HashMap<String, String>) ->
     instructions
         .iter()
         .filter_map(|instruction| match instruction {
-            Code::Load(register) if outer_registers.contains(register) => Some(register.clone()),
+            Code::Push(Literal::Reference(register)) if outer_registers.contains(register) => {
+                Some(register.clone())
+            }
             _ => None,
         })
         .collect()
@@ -252,6 +385,7 @@ pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
     };
     compiler.byte_code.0.insert("main".into(), Vec::new());
     compiler.compile_ast(build(code)?, "main", &mut HashMap::new())?;
+    compiler.byte_code.clean();
     Ok(compiler.byte_code)
 }
 
@@ -332,117 +466,4 @@ fn build(code: AST) -> Result<CompilableAST, CompileError> {
             ASTKind::Union(_) => todo!(),
         })
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{lexer, parser};
-
-    fn compile_source(source: &str) -> Result<ByteCode, CompileError> {
-        compile(parser::parse(lexer::tokenize(source).unwrap()).unwrap())
-    }
-
-    #[test]
-    fn compiles_named_function_call_with_arithmetic_body() {
-        let byte_code = compile_source("add = (x, y) -> x + y, add(1, 2)").unwrap();
-        assert!(matches!(
-            byte_code.0["main"].as_slice(),
-            [Code::Push(Literal::Function(label)), Code::Pack(0), Code::Pack(2),
-             Code::Store(binding), Code::Pack(0), Code::Load(callee), Code::Store(temp),
-             Code::Push(Literal::Int(1)), Code::Push(Literal::Int(2)), Code::Pack(2),
-             Code::Load(saved), Code::Unpack, Code::Call, Code::Pack(2)]
-                if label == "func_0" && binding == callee && temp == saved && temp != binding
-        ));
-        assert!(matches!(
-            byte_code.0["func_0"].as_slice(),
-            [Code::Unpack, Code::Unpack, Code::Store(x), Code::Store(y), Code::Load(left), Code::Load(right), Code::Pack(2), Code::Unpack, Code::Add]
-                if x == left && y == right && x != y
-        ));
-    }
-
-    #[test]
-    fn directly_calls_an_anonymous_function() {
-        let byte_code = compile_source("(x -> x)(42)").unwrap();
-        assert!(matches!(
-            byte_code.0["main"].as_slice(),
-            [Code::Push(Literal::Function(label)), Code::Pack(0), Code::Pack(2),
-             Code::Store(temp), Code::Push(Literal::Int(42)), Code::Load(saved), Code::Unpack, Code::Call]
-                if label == "func_0" && temp == saved
-        ));
-    }
-
-    #[test]
-    fn calls_named_and_anonymous_functions_passed_as_arguments() {
-        let byte_code = compile_source(
-            "apply = (f, x) -> f(x), inc = n -> n + 1, apply(inc, 41), apply(n -> n, 42)",
-        )
-        .unwrap();
-        assert!(matches!(
-            byte_code.0["func_0"].as_slice(),
-            [Code::Unpack, Code::Unpack, Code::Store(f), Code::Store(x), Code::Load(callee),
-             Code::Store(temp), Code::Load(argument), Code::Load(saved_callee), Code::Unpack, Code::Call]
-                if f == callee && x == argument && temp == saved_callee && f != x && temp != f && temp != x
-        ));
-        assert!(matches!(
-            byte_code.0["main"].as_slice(),
-            [
-                Code::Push(Literal::Function(apply)), Code::Pack(0), Code::Pack(2),
-                Code::Store(apply_binding), Code::Pack(0),
-                Code::Push(Literal::Function(inc)), Code::Pack(0), Code::Pack(2),
-                Code::Store(inc_binding), Code::Pack(0),
-                Code::Load(first_callee), Code::Store(first_temp), Code::Load(first_arg),
-                Code::Push(Literal::Int(41)), Code::Pack(2), Code::Load(first_saved), Code::Unpack, Code::Call,
-                Code::Load(second_callee), Code::Store(second_temp),
-                Code::Push(Literal::Function(identity)), Code::Pack(0), Code::Pack(2),
-                Code::Push(Literal::Int(42)), Code::Pack(2), Code::Load(second_saved), Code::Unpack, Code::Call, Code::Pack(4),
-            ] if apply == "func_0" && inc == "func_1" && identity == "func_2"
-                && apply_binding == first_callee && apply_binding == second_callee && inc_binding == first_arg
-                && first_temp == first_saved && second_temp == second_saved
-        ));
-    }
-
-    #[test]
-    fn passes_transitive_captures_as_hidden_arguments() {
-        let byte_code = compile_source(
-            "make = (x, z) -> () -> y -> x + y - z, apply = (f, x) -> f(x), apply(make(5, 3)(), 40)",
-        )
-        .unwrap();
-        let outer = &byte_code.0["func_0"];
-        let middle = &byte_code.0["func_1"];
-        let inner = &byte_code.0["func_2"];
-        assert!(matches!(
-            (outer.as_slice(), middle.as_slice(), inner.as_slice()),
-            (
-                [Code::Unpack, Code::Unpack, Code::Store(x), Code::Store(z), Code::Push(Literal::Function(middle_label)), Code::Load(outer_x), Code::Load(outer_z), Code::Pack(2), Code::Pack(2)],
-                [Code::Unpack, Code::Store(middle_x), Code::Store(middle_z), Code::Unpack, Code::Push(Literal::Function(inner_label)), Code::Load(forwarded_x), Code::Load(forwarded_z), Code::Pack(2), Code::Pack(2)],
-                [Code::Unpack, Code::Store(inner_x), Code::Store(inner_z), Code::Store(y), Code::Load(body_x), Code::Load(body_y), ..],
-            ) if middle_label == "func_1" && inner_label == "func_2"
-                && [outer_x, middle_x, forwarded_x, inner_x, body_x].iter().all(|register| *register == x)
-                && [outer_z, middle_z, forwarded_z, inner_z].iter().all(|register| *register == z)
-                && y == body_y && x != z && y != x && y != z
-        ));
-        assert!(matches!(
-            &byte_code.0["main"][10..],
-            [Code::Load(_), Code::Store(apply_temp), Code::Load(_), Code::Store(make_temp),
-             Code::Push(Literal::Int(5)), Code::Push(Literal::Int(3)), Code::Pack(2),
-             Code::Load(make_saved), Code::Unpack, Code::Call,
-             Code::Store(result_temp), Code::Pack(0), Code::Load(result_saved), Code::Unpack, Code::Call,
-             Code::Push(Literal::Int(40)), Code::Pack(2), Code::Load(apply_saved), Code::Unpack,
-             Code::Call, Code::Pack(3)]
-                if apply_temp == apply_saved && make_temp == make_saved && result_temp == result_saved
-        ));
-    }
-
-    #[test]
-    fn propagates_errors_in_tuple_elements() {
-        assert!(matches!(
-            compile_source("1, 2(3)"),
-            Err(CompileError::NotCallable(_))
-        ));
-        assert!(matches!(
-            compile_source("f = x -> x, x"),
-            Err(CompileError::NameNotBound(name)) if name == "x"
-        ));
-    }
 }

@@ -13,8 +13,8 @@ fn main() -> anyhow::Result<()> {
 
     let ast = parser::parse(tokens)?;
 
-    println!("{ast:?}");
-    println!("================================================");
+    // println!("{ast:?}");
+    // println!("================================================");
 
     let compiled = compiler::compile(ast)?;
 

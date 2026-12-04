@@ -1,6 +1,10 @@
 // a: (Str, Int) = ("Str", 2),
-apply = (f, x) -> f(x),
-inc = n -> n + 1,
-apply(inc, 41),
-a = 1,
-apply(n -> n + a, 40)
+//apply = (f, x) -> f(x),
+//inc = n -> n + 1,
+//apply(inc, 41),
+//a = 1,
+//apply(n -> n + a, 40)
+
+x = (x, 1),
+(a, b) = x,
+(c, d) = a
