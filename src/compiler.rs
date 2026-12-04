@@ -12,9 +12,9 @@ use crate::{
 #[derive(Debug)]
 pub enum Code {
     Call,
-    Push(Literal),
-    Load(String),
-    /// Allocate an uninitialized cell. `Load` pushes a reference to the cell.
+    Const(Literal),
+    Ref(String),
+    /// Allocate an uninitialized cell. `Ref` pushes a reference to the cell.
     Reserve(String),
     Store(String),
     Pack(usize),
@@ -23,15 +23,15 @@ pub enum Code {
     Add,
     Mul,
     Sub,
-    Dev,
+    Div,
 }
 
 impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Code::Call => write!(f, "call"),
-            Code::Push(v) => write!(f, "push   {v}"),
-            Code::Load(v) => write!(f, "load   {v}"),
+            Code::Const(v) => write!(f, "const  {v}"),
+            Code::Ref(v) => write!(f, "ref    {v}"),
             Code::Reserve(v) => write!(f, "reserve {v}"),
             Code::Store(v) => write!(f, "store  {v}"),
             Code::Pack(v) => write!(f, "pack   {v}"),
@@ -40,7 +40,7 @@ impl fmt::Display for Code {
             Code::Add => write!(f, "add"),
             Code::Mul => write!(f, "mul"),
             Code::Sub => write!(f, "sub"),
-            Code::Dev => write!(f, "dev"),
+            Code::Div => write!(f, "div"),
         }
     }
 }
@@ -111,7 +111,7 @@ fn builtin_instruction(s: &str) -> Option<Code> {
         "+" => Code::Add,
         "*" => Code::Mul,
         "-" => Code::Sub,
-        "/" => Code::Dev,
+        "/" => Code::Div,
         _ => return None,
     })
 }
@@ -134,9 +134,9 @@ impl Compiler {
     }
 
     fn emit_function_value(&mut self, function: &str, label: String, captures: &[String]) {
-        self.emit(function, Code::Push(Literal::Function(label)));
+        self.emit(function, Code::Const(Literal::Function(label)));
         for register in captures {
-            self.emit(function, Code::Load(register.clone()));
+            self.emit(function, Code::Ref(register.clone()));
         }
         self.emit(function, Code::Pack(captures.len()));
         self.emit(function, Code::Pack(2));
@@ -221,7 +221,7 @@ impl Compiler {
                 let callee = self.new_register();
                 self.emit(function, Code::Store(callee.clone()));
                 self.compile_ast(*right, function, names)?;
-                self.emit(function, Code::Load(callee));
+                self.emit(function, Code::Ref(callee));
                 self.emit(function, Code::Unpack);
                 self.emit(function, Code::Call);
             }
@@ -238,11 +238,11 @@ impl Compiler {
                 self.emit_function_value(function, label, &captures);
             }
             CompilableAST::Const(c) => match c {
-                Const::Int(i) => self.emit(function, Code::Push(Literal::Int(i))),
-                Const::Float(f) => self.emit(function, Code::Push(Literal::Float(f))),
-                Const::Str(string) => self.emit(function, Code::Push(Literal::String(string))),
+                Const::Int(i) => self.emit(function, Code::Const(Literal::Int(i))),
+                Const::Float(f) => self.emit(function, Code::Const(Literal::Float(f))),
+                Const::Str(string) => self.emit(function, Code::Const(Literal::String(string))),
                 Const::Name(name) => match names.get(&name).cloned() {
-                    Some(register) => self.emit(function, Code::Load(register)),
+                    Some(register) => self.emit(function, Code::Ref(register)),
                     None => {
                         let instruction =
                             builtin_instruction(&name).ok_or(CompileError::NameNotBound(name))?;
@@ -275,7 +275,7 @@ fn captured_registers(instructions: &[Code], names: &HashMap<String, String>) ->
     let mut captures: Vec<_> = instructions
         .iter()
         .filter_map(|instruction| match instruction {
-            Code::Load(register) if outer_registers.contains(register) => Some(register.clone()),
+            Code::Ref(register) if outer_registers.contains(register) => Some(register.clone()),
             _ => None,
         })
         .collect::<HashSet<_>>()
@@ -409,8 +409,8 @@ mod tests {
         let byte_code = compile_source("(x -> x)(42)").unwrap();
         assert!(matches!(
             byte_code.0["main"].as_slice(),
-            [Code::Push(Literal::Function(label)), Code::Pack(0), Code::Pack(2),
-             Code::Store(temp), Code::Push(Literal::Int(42)), Code::Load(saved), Code::Unpack, Code::Call]
+            [Code::Const(Literal::Function(label)), Code::Pack(0), Code::Pack(2),
+             Code::Store(temp), Code::Const(Literal::Int(42)), Code::Ref(saved), Code::Unpack, Code::Call]
                 if label == "func_0" && temp == saved
         ));
     }
@@ -446,9 +446,9 @@ mod tests {
         assert!(matches!(
             (outer.as_slice(), middle.as_slice(), inner.as_slice()),
             (
-                [Code::Unpack, Code::Unpack, Code::Store(x), Code::Store(z), Code::Push(Literal::Function(middle_label)), Code::Load(outer_x), Code::Load(outer_z), Code::Pack(2), Code::Pack(2)],
-                [Code::Unpack, Code::Store(middle_x), Code::Store(middle_z), Code::Unpack, Code::Push(Literal::Function(inner_label)), Code::Load(forwarded_x), Code::Load(forwarded_z), Code::Pack(2), Code::Pack(2)],
-                [Code::Unpack, Code::Store(inner_x), Code::Store(inner_z), Code::Store(y), Code::Load(body_x), Code::Load(body_y), ..],
+                [Code::Unpack, Code::Unpack, Code::Store(x), Code::Store(z), Code::Const(Literal::Function(middle_label)), Code::Ref(outer_x), Code::Ref(outer_z), Code::Pack(2), Code::Pack(2)],
+                [Code::Unpack, Code::Store(middle_x), Code::Store(middle_z), Code::Unpack, Code::Const(Literal::Function(inner_label)), Code::Ref(forwarded_x), Code::Ref(forwarded_z), Code::Pack(2), Code::Pack(2)],
+                [Code::Unpack, Code::Store(inner_x), Code::Store(inner_z), Code::Store(y), Code::Ref(body_x), Code::Ref(body_y), ..],
             ) if middle_label == "func_1" && inner_label == "func_2"
                 && [outer_x, middle_x, forwarded_x, inner_x, body_x].iter().all(|register| *register == x)
                 && [outer_z, middle_z, forwarded_z, inner_z].iter().all(|register| *register == z)
@@ -467,7 +467,7 @@ mod tests {
     fn recursively_references_a_function_during_its_binding() {
         let byte_code = compile_source("countdown = n -> countdown(n), countdown(3)").unwrap();
         let body = &byte_code.0["func_0"];
-        assert!(body.iter().any(|code| matches!(code, Code::Load(_))));
+        assert!(body.iter().any(|code| matches!(code, Code::Ref(_))));
         assert!(body.iter().any(|code| matches!(code, Code::Call)));
         assert!(
             byte_code.0["main"]
@@ -481,7 +481,7 @@ mod tests {
         let byte_code = compile_source("value = value, value").unwrap();
         assert!(matches!(
             byte_code.0["main"].as_slice(),
-            [Code::Reserve(binding), Code::Load(read), Code::Store(store), Code::Pack(0), Code::Load(result), Code::Pack(2)]
+            [Code::Reserve(binding), Code::Ref(read), Code::Store(store), Code::Pack(0), Code::Ref(result), Code::Pack(2)]
                 if binding == read && read == store && store == result
         ));
     }
@@ -491,9 +491,9 @@ mod tests {
         let byte_code = compile_source("(left, right) = (right, left), left").unwrap();
         assert!(matches!(
             byte_code.0["main"].as_slice(),
-            [Code::Reserve(left), Code::Reserve(right), Code::Load(right_read), Code::Load(left_read),
+            [Code::Reserve(left), Code::Reserve(right), Code::Ref(right_read), Code::Ref(left_read),
              Code::Pack(2), Code::Unpack, Code::Store(left_store), Code::Store(right_store),
-             Code::Pack(0), Code::Load(result), Code::Pack(2)]
+             Code::Pack(0), Code::Ref(result), Code::Pack(2)]
                 if left == left_read && right == right_read && left == left_store
                     && right == right_store && result == left
         ));

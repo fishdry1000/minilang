@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     let result = vm
         .run(&compiled)
         .map_err(|error| anyhow::anyhow!("virtual machine error: {error:?}"))?;
-    println!("result: {}", vm.format_value(result));
+    println!("result: {}", vm.format_value(&result));
 
     // let typed_ast = type_checker::check(&ast, &content)?;
 

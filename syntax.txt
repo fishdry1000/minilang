@@ -1,37 +1,55 @@
-
-$Point = struct$(x: Int, y: Int),
-$x = Point(2, 4),
-$y = Point(3, 5),
-dot = $(Point(ax = x, ay = y), Point(bx = x, by = y)) -> ax * bx + ay * by,
-dot(x, y) // 26
-
-dot:
-    unpack // captures
-    unpack
-    unpack
-    store 1
-    store 2
-    unpack
-    store 3
-    store 4
-    load 1
-    load 2
-    mul
-    load 3
-    load 4
-    mul
-    add
+x = (x, 1),
+(a, b) = x,
+(c, d) = a
 
 main:
-    push 2
-    push 4
-    pack 2
-    store 1
-    push 3
-    push 5
-    pack 2
-    store 2
-    pack 2
-    pack 0
-    push fn dot
+    reserve reg0
+    ref     reg0
+    const   i 1
+    pack    2       // (ref x, 1)
+    store   reg0
+    pack    0       // result of x = (x, 1)
+    reserve reg1
+    reserve reg2
+    ref     reg0
+    unpack          // resolve x to a tuple and put its first field on top
+    store   reg1    // a = ref x
+    store   reg2    // b = 1
+    pack    0
+    reserve reg3
+    reserve reg4
+    ref     reg1
+    unpack          // follow a to x, then unpack x's tuple
+    store   reg3    // c = ref x
+    store   reg4    // d = 1
+    pack    0
+    pack    3       // ((), (), ())
+
+f = () -> f,
+f()()
+
+func_0:
+    unpack          // unpack the capture tuple
+    store   reg0    // local slot containing a reference to the outer f
+    unpack          // unpack the empty argument tuple
+    ref     reg0    // returned implicitly at the end of the function
+main:
+    reserve reg0
+    const   fn func_0
+    ref     reg0
+    pack    1       // captures = (ref f)
+    pack    2       // closure = (entry, captures)
+    store   reg0
+    pack    0       // result of the binding
+    ref     reg0
+    store   reg1
+    pack    0       // argument
+    ref     reg1
+    unpack          // argument, captures, entry (top)
     call
+    store   reg2    // result of f(), which refers back to the closure
+    pack    0       // argument
+    ref     reg2
+    unpack
+    call
+    pack    2       // ((), f()())
