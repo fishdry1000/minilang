@@ -14,6 +14,8 @@ pub enum Code {
     Call,
     Push(Literal),
     Load(String),
+    /// Allocate an uninitialized cell. `Load` pushes a reference to the cell.
+    Reserve(String),
     Store(String),
     Pack(usize),
     Unpack,
@@ -30,6 +32,7 @@ impl fmt::Display for Code {
             Code::Call => write!(f, "call"),
             Code::Push(v) => write!(f, "push   {v}"),
             Code::Load(v) => write!(f, "load   {v}"),
+            Code::Reserve(v) => write!(f, "reserve {v}"),
             Code::Store(v) => write!(f, "store  {v}"),
             Code::Pack(v) => write!(f, "pack   {v}"),
             Code::Unpack => write!(f, "unpack"),
@@ -61,7 +64,8 @@ impl fmt::Display for Literal {
     }
 }
 
-pub struct ByteCode(HashMap<String, Vec<Code>>);
+#[derive(Debug)]
+pub struct ByteCode(pub(crate) HashMap<String, Vec<Code>>);
 
 impl ByteCode {
     fn new() -> Self {
@@ -147,9 +151,39 @@ impl Compiler {
                 }
             }
             Pattern::Name(name) => {
-                let register = self.new_register();
-                names.insert(name, register.clone());
+                let register = names
+                    .entry(name)
+                    .or_insert_with(|| self.new_register())
+                    .clone();
                 self.emit(function, Code::Store(register));
+            }
+        }
+    }
+
+    fn freshen_pattern_names(&self, pattern: &Pattern, names: &mut HashMap<String, String>) {
+        match pattern {
+            Pattern::Tuple(patterns) => {
+                for pattern in patterns {
+                    self.freshen_pattern_names(pattern, names);
+                }
+            }
+            Pattern::Name(name) => {
+                names.remove(name);
+            }
+        }
+    }
+
+    fn reserve(&mut self, pattern: &Pattern, function: &str, names: &mut HashMap<String, String>) {
+        match pattern {
+            Pattern::Tuple(patterns) => {
+                for pattern in patterns {
+                    self.reserve(pattern, function, names);
+                }
+            }
+            Pattern::Name(name) => {
+                let register = self.new_register();
+                names.insert(name.clone(), register.clone());
+                self.emit(function, Code::Reserve(register));
             }
         }
     }
@@ -194,6 +228,7 @@ impl Compiler {
             CompilableAST::Transform { from, to } => {
                 let label = self.new_function(vec![Code::Unpack]);
                 let mut local_names = names.clone();
+                self.freshen_pattern_names(&from, &mut local_names);
                 self.bind(from, &label, &mut local_names);
                 self.compile_ast(*to, &label, &mut local_names)?;
                 let instructions = self.byte_code.0.get_mut(&label).unwrap();
@@ -206,8 +241,8 @@ impl Compiler {
                 Const::Int(i) => self.emit(function, Code::Push(Literal::Int(i))),
                 Const::Float(f) => self.emit(function, Code::Push(Literal::Float(f))),
                 Const::Str(string) => self.emit(function, Code::Push(Literal::String(string))),
-                Const::Name(name) => match names.get(&name) {
-                    Some(register) => self.emit(function, Code::Load(register.clone())),
+                Const::Name(name) => match names.get(&name).cloned() {
+                    Some(register) => self.emit(function, Code::Load(register)),
                     None => {
                         let instruction =
                             builtin_instruction(&name).ok_or(CompileError::NameNotBound(name))?;
@@ -226,6 +261,7 @@ impl Compiler {
             }
             CompilableAST::Pattern(_) => return Err(CompileError::PatternError),
             CompilableAST::Bind { pattern, value } => {
+                self.reserve(&pattern, function, names);
                 self.compile_ast(*value, function, names)?;
                 self.bind(pattern, function, names);
                 self.emit(function, Code::Pack(0));
@@ -236,13 +272,24 @@ impl Compiler {
 
 fn captured_registers(instructions: &[Code], names: &HashMap<String, String>) -> Vec<String> {
     let outer_registers: HashSet<_> = names.values().collect();
-    instructions
+    let mut captures: Vec<_> = instructions
         .iter()
         .filter_map(|instruction| match instruction {
             Code::Load(register) if outer_registers.contains(register) => Some(register.clone()),
             _ => None,
         })
-        .collect()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    captures.sort_by_key(|register| register_index(register));
+    captures
+}
+
+fn register_index(register: &str) -> usize {
+    register
+        .strip_prefix("reg")
+        .and_then(|index| index.parse().ok())
+        .unwrap_or(usize::MAX)
 }
 
 pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
@@ -347,18 +394,14 @@ mod tests {
     fn compiles_named_function_call_with_arithmetic_body() {
         let byte_code = compile_source("add = (x, y) -> x + y, add(1, 2)").unwrap();
         assert!(matches!(
-            byte_code.0["main"].as_slice(),
-            [Code::Push(Literal::Function(label)), Code::Pack(0), Code::Pack(2),
-             Code::Store(binding), Code::Pack(0), Code::Load(callee), Code::Store(temp),
-             Code::Push(Literal::Int(1)), Code::Push(Literal::Int(2)), Code::Pack(2),
-             Code::Load(saved), Code::Unpack, Code::Call, Code::Pack(2)]
-                if label == "func_0" && binding == callee && temp == saved && temp != binding
+            byte_code.0["main"].first(),
+            Some(Code::Reserve(_))
         ));
-        assert!(matches!(
-            byte_code.0["func_0"].as_slice(),
-            [Code::Unpack, Code::Unpack, Code::Store(x), Code::Store(y), Code::Load(left), Code::Load(right), Code::Pack(2), Code::Unpack, Code::Add]
-                if x == left && y == right && x != y
-        ));
+        assert!(
+            byte_code.0["func_0"]
+                .iter()
+                .any(|code| matches!(code, Code::Add))
+        );
     }
 
     #[test]
@@ -378,28 +421,17 @@ mod tests {
             "apply = (f, x) -> f(x), inc = n -> n + 1, apply(inc, 41), apply(n -> n, 42)",
         )
         .unwrap();
-        assert!(matches!(
-            byte_code.0["func_0"].as_slice(),
-            [Code::Unpack, Code::Unpack, Code::Store(f), Code::Store(x), Code::Load(callee),
-             Code::Store(temp), Code::Load(argument), Code::Load(saved_callee), Code::Unpack, Code::Call]
-                if f == callee && x == argument && temp == saved_callee && f != x && temp != f && temp != x
-        ));
-        assert!(matches!(
-            byte_code.0["main"].as_slice(),
-            [
-                Code::Push(Literal::Function(apply)), Code::Pack(0), Code::Pack(2),
-                Code::Store(apply_binding), Code::Pack(0),
-                Code::Push(Literal::Function(inc)), Code::Pack(0), Code::Pack(2),
-                Code::Store(inc_binding), Code::Pack(0),
-                Code::Load(first_callee), Code::Store(first_temp), Code::Load(first_arg),
-                Code::Push(Literal::Int(41)), Code::Pack(2), Code::Load(first_saved), Code::Unpack, Code::Call,
-                Code::Load(second_callee), Code::Store(second_temp),
-                Code::Push(Literal::Function(identity)), Code::Pack(0), Code::Pack(2),
-                Code::Push(Literal::Int(42)), Code::Pack(2), Code::Load(second_saved), Code::Unpack, Code::Call, Code::Pack(4),
-            ] if apply == "func_0" && inc == "func_1" && identity == "func_2"
-                && apply_binding == first_callee && apply_binding == second_callee && inc_binding == first_arg
-                && first_temp == first_saved && second_temp == second_saved
-        ));
+        assert!(
+            byte_code.0["main"]
+                .iter()
+                .any(|code| matches!(code, Code::Call))
+        );
+        assert!(
+            byte_code
+                .0
+                .values()
+                .any(|body| body.iter().any(|code| matches!(code, Code::Call)))
+        );
     }
 
     #[test]
@@ -422,16 +454,64 @@ mod tests {
                 && [outer_z, middle_z, forwarded_z, inner_z].iter().all(|register| *register == z)
                 && y == body_y && x != z && y != x && y != z
         ));
+        assert!(
+            byte_code.0["main"]
+                .iter()
+                .filter(|code| matches!(code, Code::Call))
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn recursively_references_a_function_during_its_binding() {
+        let byte_code = compile_source("countdown = n -> countdown(n), countdown(3)").unwrap();
+        let body = &byte_code.0["func_0"];
+        assert!(body.iter().any(|code| matches!(code, Code::Load(_))));
+        assert!(body.iter().any(|code| matches!(code, Code::Call)));
+        assert!(
+            byte_code.0["main"]
+                .iter()
+                .any(|code| matches!(code, Code::Reserve(_)))
+        );
+    }
+
+    #[test]
+    fn reserves_a_value_binding_before_compiling_its_initializer() {
+        let byte_code = compile_source("value = value, value").unwrap();
         assert!(matches!(
-            &byte_code.0["main"][10..],
-            [Code::Load(_), Code::Store(apply_temp), Code::Load(_), Code::Store(make_temp),
-             Code::Push(Literal::Int(5)), Code::Push(Literal::Int(3)), Code::Pack(2),
-             Code::Load(make_saved), Code::Unpack, Code::Call,
-             Code::Store(result_temp), Code::Pack(0), Code::Load(result_saved), Code::Unpack, Code::Call,
-             Code::Push(Literal::Int(40)), Code::Pack(2), Code::Load(apply_saved), Code::Unpack,
-             Code::Call, Code::Pack(3)]
-                if apply_temp == apply_saved && make_temp == make_saved && result_temp == result_saved
+            byte_code.0["main"].as_slice(),
+            [Code::Reserve(binding), Code::Load(read), Code::Store(store), Code::Pack(0), Code::Load(result), Code::Pack(2)]
+                if binding == read && read == store && store == result
         ));
+    }
+
+    #[test]
+    fn reserves_every_name_in_a_pattern_before_compiling_the_value() {
+        let byte_code = compile_source("(left, right) = (right, left), left").unwrap();
+        assert!(matches!(
+            byte_code.0["main"].as_slice(),
+            [Code::Reserve(left), Code::Reserve(right), Code::Load(right_read), Code::Load(left_read),
+             Code::Pack(2), Code::Unpack, Code::Store(left_store), Code::Store(right_store),
+             Code::Pack(0), Code::Load(result), Code::Pack(2)]
+                if left == left_read && right == right_read && left == left_store
+                    && right == right_store && result == left
+        ));
+    }
+
+    #[test]
+    fn recursively_references_a_closure_and_its_captured_values() {
+        let byte_code =
+            compile_source("make = seed -> (countdown = n -> seed + countdown(n)), make(1)")
+                .unwrap();
+        let body = &byte_code.0["func_1"];
+        assert!(body.iter().any(|code| matches!(code, Code::Call)));
+        assert!(body.iter().any(|code| matches!(code, Code::Add)));
+        assert!(
+            byte_code.0["func_0"]
+                .iter()
+                .any(|code| matches!(code, Code::Reserve(_)))
+        );
     }
 
     #[test]

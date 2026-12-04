@@ -4,6 +4,7 @@ mod error;
 mod lexer;
 mod parser;
 mod type_checker;
+mod vm;
 use std::fs;
 
 fn main() -> anyhow::Result<()> {
@@ -19,6 +20,11 @@ fn main() -> anyhow::Result<()> {
     let compiled = compiler::compile(ast)?;
 
     println!("{compiled}");
+    let mut vm = vm::Vm::new();
+    let result = vm
+        .run(&compiled)
+        .map_err(|error| anyhow::anyhow!("virtual machine error: {error:?}"))?;
+    println!("result: {}", vm.format_value(result));
 
     // let typed_ast = type_checker::check(&ast, &content)?;
 
