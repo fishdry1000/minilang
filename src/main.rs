@@ -1,10 +1,4 @@
-mod algorithm;
-mod compiler;
-mod error;
-mod lexer;
-mod parser;
-mod type_checker;
-mod vm;
+use minilang::{compiler, lexer, parser, vm};
 use std::fs;
 
 fn main() -> anyhow::Result<()> {
