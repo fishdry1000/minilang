@@ -54,12 +54,12 @@ pub enum Literal {
     Reference(Reg),
 }
 
-impl From<&Literal> for u64 {
-    fn from(value: &Literal) -> Self {
-        match value {
-            Literal::Int(i) => i.to_owned() as u64,
+impl Literal {
+    pub fn to_bits(&self) -> u64 {
+        match self {
+            Literal::Int(i) => *i as u64,
             Literal::Float(f) => f.to_bits(),
-            Literal::Function(v) | Literal::Reference(v) => v.to_owned() as u64,
+            Literal::Function(v) | Literal::Reference(v) => *v as u64,
         }
     }
 }

@@ -39,7 +39,7 @@ fn run_inner(
                 reg,
                 packs,
             )?,
-            Code::Push(literal) => stack.push(literal.into()),
+            Code::Push(literal) => stack.push(literal.to_bits()),
             Code::Store(r) => {
                 reg.insert(*r, stack.pop().ok_or(VMError::EmptyStack(Code::Store(*r)))?);
             }
