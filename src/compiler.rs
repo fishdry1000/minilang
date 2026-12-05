@@ -173,6 +173,7 @@ pub enum CompilableAST {
     Transform { from: Pattern, to: Box<Self> },
     Const(Const),
     Tuple(Vec<Self>),
+    Union(Vec<Self>),
     Pattern(Pattern),
     Bind { pattern: Pattern, value: Box<Self> },
 }
@@ -386,6 +387,9 @@ impl Compiler {
                 }
                 self.emit(function, Code::Pack(len));
                 self.to_ref(function);
+            }
+            CompilableAST::Union(items) => {
+                todo!()
             }
             CompilableAST::Pattern(_) => return Err(CompileError::PatternError),
             CompilableAST::Bind { pattern, value } => {
