@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use thiserror::Error;
 
-use crate::compiler::CompilableAST;
+use crate::compiler::{Code, CompilableAST, Function, Reg};
 
 #[derive(Debug, PartialEq)]
 pub struct Spanned<T> {
@@ -50,4 +50,16 @@ pub enum CompileError {
     NameNotBound(String),
     #[error("not callable")]
     NotCallable(CompilableAST),
+}
+
+#[derive(Debug, Error)]
+pub enum VMError {
+    #[error("no such function: {0}")]
+    NoSuchFunction(Function),
+    #[error("no such register: {0}")]
+    NoSuchRegister(Reg),
+    #[error("not a pack")]
+    NotAPack,
+    #[error("empty stack error: {0}")]
+    EmptyStack(Code),
 }

@@ -13,7 +13,7 @@ use crate::{
 pub enum Code {
     Call,
     Push(Literal),
-    Store(String),
+    Store(Reg),
     Pack(usize),
     Deref,
     Unpack,
@@ -29,7 +29,7 @@ impl fmt::Display for Code {
         match self {
             Code::Call => write!(f, "call"),
             Code::Push(v) => write!(f, "push   {v}"),
-            Code::Store(v) => write!(f, "store  {v}"),
+            Code::Store(v) => write!(f, "store  & {v}"),
             Code::Pack(v) => write!(f, "pack   {v}"),
             Code::Deref => write!(f, "deref"),
             Code::Unpack => write!(f, "unpack"),
@@ -45,17 +45,25 @@ impl fmt::Display for Code {
 #[derive(Debug)]
 pub enum Literal {
     Int(i64),
-    String(String),
     Float(f64),
-    Function(String),
-    Reference(String),
+    Function(Function),
+    Reference(Reg),
+}
+
+impl From<&Literal> for u64 {
+    fn from(value: &Literal) -> Self {
+        match value {
+            Literal::Int(i) => i.to_owned() as u64,
+            Literal::Float(f) => f.to_bits(),
+            Literal::Function(v) | Literal::Reference(v) => v.to_owned() as u64,
+        }
+    }
 }
 
 impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Literal::Int(i) => write!(f, "i {i}"),
-            Literal::String(s) => write!(f, "s {s}"),
             Literal::Float(fl) => write!(f, "f {fl}"),
             Literal::Function(label) => write!(f, "@ {label}"),
             Literal::Reference(register) => write!(f, "& {register}"),
@@ -63,15 +71,17 @@ impl fmt::Display for Literal {
     }
 }
 
-pub struct ByteCode(HashMap<String, Vec<Code>>);
+pub struct ByteCode(pub Vec<Vec<Code>>);
+pub type Function = usize;
+pub type Reg = usize;
 
 impl ByteCode {
     fn new() -> Self {
-        ByteCode(HashMap::new())
+        ByteCode(Vec::new())
     }
 
     fn clean(&mut self) {
-        for codes in self.0.values_mut() {
+        for codes in self.0.iter_mut() {
             loop {
                 let mut reference_counts = HashMap::new();
                 for register in codes
@@ -113,10 +123,7 @@ impl ByteCode {
         }
     }
 
-    fn remove_stack_value(
-        stack: &mut Vec<Code>,
-        reference_counts: &HashMap<String, usize>,
-    ) -> bool {
+    fn remove_stack_value(stack: &mut Vec<Code>, reference_counts: &HashMap<Reg, usize>) -> bool {
         let mut remaining = 1;
         let mut instructions = stack.iter().enumerate().rev().peekable();
         while let Some((index, code)) = instructions.next() {
@@ -146,7 +153,7 @@ impl ByteCode {
 
 impl fmt::Display for ByteCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (k, v) in self.0.iter() {
+        for (k, v) in self.0.iter().enumerate() {
             writeln!(f, "{k}:")?;
             for c in v {
                 writeln!(f, "    {c}")?
@@ -202,23 +209,22 @@ fn builtin_instruction(s: &str) -> Option<Code> {
 }
 
 impl Compiler {
-    fn new_function(&mut self, instructions: Vec<Code>) -> String {
-        let label = format!("func_{}", self.byte_code.0.len() - 1);
-        self.byte_code.0.insert(label.clone(), instructions);
-        label
+    fn new_function(&mut self, instructions: Vec<Code>) -> Function {
+        self.byte_code.0.push(instructions);
+        self.byte_code.0.len() - 1
     }
 
-    fn emit(&mut self, function: &str, code: Code) {
+    fn emit(&mut self, function: Function, code: Code) {
         self.byte_code.0.get_mut(function).unwrap().push(code);
     }
 
-    fn new_register(&mut self) -> String {
-        let register = format!("reg{}", self.next_register);
+    fn new_register(&mut self) -> Reg {
+        let register = self.next_register;
         self.next_register += 1;
         register
     }
 
-    fn register_for(&mut self, name: &str, names: &mut HashMap<String, String>) -> String {
+    fn register_for(&mut self, name: &str, names: &mut HashMap<String, Reg>) -> Reg {
         if let Some(register) = names.get(name) {
             return register.clone();
         }
@@ -227,13 +233,13 @@ impl Compiler {
         register
     }
 
-    fn to_ref(&mut self, function: &str) {
+    fn to_ref(&mut self, function: Function) {
         let register = self.new_register();
         self.emit(function, Code::Store(register.clone()));
         self.emit(function, Code::Push(Literal::Reference(register)));
     }
 
-    fn emit_func(&mut self, function: &str, label: String, captures: &[String]) {
+    fn emit_func(&mut self, function: Function, label: Function, captures: &[Reg]) {
         self.emit(function, Code::Push(Literal::Function(label)));
         for register in captures {
             self.emit(function, Code::Push(Literal::Reference(register.clone())));
@@ -243,12 +249,12 @@ impl Compiler {
         self.to_ref(function);
     }
 
-    fn emit_const(&mut self, function: &str, literal: Literal) {
+    fn emit_const(&mut self, function: Function, literal: Literal) {
         self.emit(function, Code::Push(literal));
         self.to_ref(function);
     }
 
-    fn bind(&mut self, pattern: Pattern, function: &str, names: &mut HashMap<String, String>) {
+    fn bind(&mut self, pattern: Pattern, function: Function, names: &mut HashMap<String, Reg>) {
         match pattern {
             Pattern::Tuple(patterns) => {
                 self.emit(function, Code::Deref);
@@ -268,8 +274,8 @@ impl Compiler {
     fn compile_ast(
         &mut self,
         ast: CompilableAST,
-        function: &str,
-        names: &mut HashMap<String, String>,
+        function: Function,
+        names: &mut HashMap<String, Reg>,
     ) -> Result<(), CompileError> {
         Ok(match ast {
             CompilableAST::Call { left, right } => {
@@ -308,20 +314,20 @@ impl Compiler {
                 self.to_ref(function);
             }
             CompilableAST::Transform { from, to } => {
-                let label = self.new_function(vec![Code::Unpack]);
+                let new_func = self.new_function(vec![Code::Unpack]);
                 let mut local_names = names.clone();
-                self.bind(from, &label, &mut local_names);
-                self.compile_ast(*to, &label, &mut local_names)?;
-                let instructions = self.byte_code.0.get_mut(&label).unwrap();
+                self.bind(from, new_func, &mut local_names);
+                self.compile_ast(*to, new_func, &mut local_names)?;
+                let instructions = self.byte_code.0.get_mut(new_func).unwrap();
                 let captures = captured_registers(instructions, names);
                 // Bind the captures immediately after unpacking them, before the explicit argument.
                 instructions.splice(1..1, captures.iter().cloned().map(Code::Store));
-                self.emit_func(function, label, &captures);
+                self.emit_func(function, new_func, &captures);
             }
             CompilableAST::Const(c) => match c {
                 Const::Int(i) => self.emit_const(function, Literal::Int(i)),
                 Const::Float(f) => self.emit_const(function, Literal::Float(f)),
-                Const::Str(string) => self.emit_const(function, Literal::String(string)),
+                Const::Str(_string) => todo!(),
                 Const::Name(name) => match names.get(&name) {
                     Some(register) => {
                         self.emit(function, Code::Push(Literal::Reference(register.clone())))
@@ -365,7 +371,7 @@ impl Compiler {
     }
 }
 
-fn captured_registers(instructions: &[Code], names: &HashMap<String, String>) -> Vec<String> {
+fn captured_registers(instructions: &[Code], names: &HashMap<String, Reg>) -> Vec<Reg> {
     let outer_registers: HashSet<_> = names.values().collect();
     instructions
         .iter()
@@ -383,8 +389,8 @@ pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
         byte_code: ByteCode::new(),
         next_register: 0,
     };
-    compiler.byte_code.0.insert("main".into(), Vec::new());
-    compiler.compile_ast(build(code)?, "main", &mut HashMap::new())?;
+    compiler.byte_code.0.insert(0, Vec::new());
+    compiler.compile_ast(build(code)?, 0, &mut HashMap::new())?;
     compiler.byte_code.clean();
     Ok(compiler.byte_code)
 }

@@ -4,6 +4,7 @@ mod error;
 mod lexer;
 mod parser;
 mod type_checker;
+mod vm;
 use std::fs;
 
 fn main() -> anyhow::Result<()> {
@@ -23,6 +24,8 @@ fn main() -> anyhow::Result<()> {
     // let typed_ast = type_checker::check(&ast, &content)?;
 
     // println!("{typed_ast:#?}");
+
+    vm::run(&compiled)?;
 
     Ok(())
 }
