@@ -12,9 +12,6 @@ fn main() -> anyhow::Result<()> {
     let compiled = compiler::compile(ast)?;
     // println!("{compiled}");
 
-    // let typed_ast = type_checker::check(&ast, &content)?;
-    // println!("{typed_ast:#?}");
-
     vm::run(&compiled)?;
 
     Ok(())

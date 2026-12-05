@@ -109,14 +109,10 @@ impl Parser {
     }
 
     fn parse_sequence(&mut self, open: Option<Range<usize>>) -> Result<AST, ParserError> {
-        let mut node = self
-            .parse_separated(Separator::Comma, |parser| {
-                parser.parse_separated(Separator::Pipe, Self::parse_optional_expr)
-            })?
-            .unwrap_or(AST {
-                value: ASTKind::Tuple(Vec::new()),
-                span: 0..0,
-            });
+        let mut node = self.parse_separated(Separator::Comma)?.unwrap_or(AST {
+            value: ASTKind::Tuple(Vec::new()),
+            span: 0..0,
+        });
 
         let close = self.peek();
         debug_assert!(close.is_none_or(|token| token.value == TokenKind::Close));
@@ -132,15 +128,14 @@ impl Parser {
         Ok(node)
     }
 
-    fn parse_separated(
-        &mut self,
-        separator: Separator,
-        parse_item: impl Fn(&mut Self) -> Result<Option<AST>, ParserError>,
-    ) -> Result<Option<AST>, ParserError> {
-        let (delimiter, build): (_, fn(Vec<AST>) -> ASTKind) = match separator {
-            Separator::Comma => (TokenKind::Comma, ASTKind::Tuple),
-            Separator::Pipe => (TokenKind::Pipe, ASTKind::Union),
-        };
+    fn parse_separated(&mut self, separator: Separator) -> Result<Option<AST>, ParserError> {
+        let (delimiter, build, parse_item): (_, fn(Vec<AST>) -> ASTKind, fn(&mut Self) -> _) =
+            match separator {
+                Separator::Comma => (TokenKind::Comma, ASTKind::Tuple, |parser| {
+                    parser.parse_separated(Separator::Pipe)
+                }),
+                Separator::Pipe => (TokenKind::Pipe, ASTKind::Union, Self::parse_optional_expr),
+            };
         let mut current = parse_item(self)?;
         let mut items = Vec::new();
         let mut span = None;
@@ -153,7 +148,10 @@ impl Parser {
             self.position += 1;
             let right = parse_item(self)?;
 
-            if separator == Separator::Pipe && right.is_none() {
+            if separator == Separator::Pipe
+                && right.is_none()
+                && self.peek().is_some_and(|token| token.value == delimiter)
+            {
                 return Err(ParserError::MissingUnionMember(delimiter_span));
             }
 
@@ -414,7 +412,10 @@ mod tests {
 
     #[test]
     fn parse_pipe() {
+        assert_eq!(parse_source("(a |)"), union(vec![name("a")]));
+        assert_eq!(parse_source("a |"), union(vec![name("a")]));
         assert_eq!(parse_source("a | b"), union(vec![name("a"), name("b")]));
+        assert_eq!(parse_source("a | b |"), union(vec![name("a"), name("b")]),);
         assert_eq!(
             parse_source("(a | b | c)"),
             union(vec![name("a"), name("b"), name("c")]),
@@ -456,6 +457,10 @@ mod tests {
     #[test]
     fn parse_comma_pipe() {
         assert_eq!(
+            parse_source("a | , b"),
+            tuple(vec![union(vec![name("a")]), name("b")]),
+        );
+        assert_eq!(
             parse_source("a | b,"),
             tuple(vec![union(vec![name("a"), name("b")])]),
         );
@@ -486,7 +491,12 @@ mod tests {
 
     #[test]
     fn parse_separator_boundaries() {
-        for (source, expected_span) in [("a,", 0..2), ("a | b,", 0..6)] {
+        for (source, expected_span) in [
+            ("a,", 0..2),
+            ("a | b,", 0..6),
+            ("a |", 0..3),
+            ("(a |)", 0..5),
+        ] {
             let ast = parse(lexer::tokenize(source).unwrap()).unwrap();
             assert_eq!(ast.span, expected_span, "{source}");
         }
@@ -501,20 +511,8 @@ mod tests {
     }
 
     #[test]
-    fn reject_pipe_without_right_operand() {
-        for (source, expected_span) in [
-            ("a|", 1..2),
-            ("(a|)", 2..3),
-            ("a, b|", 4..5),
-            ("a | , b", 2..3),
-            ("a | | b", 2..3),
-            ("a | b |", 6..7),
-        ] {
-            let error = parse(lexer::tokenize(source).unwrap()).unwrap_err();
-            assert!(
-                matches!(error, ParserError::MissingUnionMember(span) if span == expected_span),
-                "{source}"
-            );
-        }
+    fn reject_consecutive_pipes() {
+        let error = parse(lexer::tokenize("a | | b").unwrap()).unwrap_err();
+        assert!(matches!(error, ParserError::MissingUnionMember(span) if span == (2..3)));
     }
 }

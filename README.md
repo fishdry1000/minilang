@@ -27,7 +27,7 @@ Bool = () | ()
 false: Bool = #0 ()
 true: Bool = #1 ()
 
-if = (b: Bool) -> t -> () -> f -> (_0 -> t() | _1 -> f()) b
+if = (b: Bool) -> t -> () -> f -> (_0 -> t(), _1 -> f()) b
 else = ()
 
 result = if true {
@@ -40,7 +40,7 @@ result = if true {
 
 ```mini
 Option = T -> (() | T)
-or = (a: Option T, b: Option T) -> (_0 -> b | _1 -> a) a
+or = (a: Option T, b: Option T) -> (_0 -> b, _1 -> a) a
 
 or(#0 (), #1 42)     // #1 42
 
