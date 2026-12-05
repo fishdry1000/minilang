@@ -64,10 +64,26 @@ fn run_inner(
             Code::Print => {
                 println!("{}", stack.pop().ok_or(VMError::EmptyStack(Code::Print))?)
             }
-            Code::Add => todo!(),
-            Code::Mul => todo!(),
-            Code::Sub => todo!(),
-            Code::Dev => todo!(),
+            Code::Add => {
+                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Add))?;
+                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Add))?;
+                stack.push(lhs + rhs);
+            }
+            Code::Mul => {
+                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Mul))?;
+                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Mul))?;
+                stack.push(lhs * rhs);
+            }
+            Code::Sub => {
+                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Sub))?;
+                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Sub))?;
+                stack.push(lhs - rhs);
+            }
+            Code::Dev => {
+                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Dev))?;
+                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Dev))?;
+                stack.push(lhs / rhs);
+            }
         };
     }
     Ok(())
