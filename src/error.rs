@@ -2,7 +2,10 @@ use std::ops::Range;
 
 use thiserror::Error;
 
-use crate::compiler::{Code, CompilableAST, Function, Reg};
+use crate::{
+    compiler::{Code, Function, Reg},
+    parser::{AST, ASTKind},
+};
 
 #[derive(Debug, PartialEq)]
 pub struct Spanned<T> {
@@ -36,11 +39,11 @@ pub enum CompileError {
     #[error("pattern error")]
     PatternError,
     #[error("mismatched type: received: {received:?}")]
-    UnexpectTypeError { received: crate::parser::ASTKind },
+    UnexpectTypeError { received: ASTKind },
     #[error("name not bound: {0}")]
     NameNotBound(String),
     #[error("not callable")]
-    NotCallable(CompilableAST),
+    NotCallable(AST),
 }
 
 #[derive(Debug, Error)]
@@ -49,8 +52,6 @@ pub enum VMError {
     NoSuchFunction(Function),
     #[error("no such register: {0}")]
     NoSuchRegister(Reg),
-    #[error("not a pack")]
-    NotAPack,
     #[error("empty stack error: {0}")]
     EmptyStack(Code),
 }
