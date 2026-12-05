@@ -231,11 +231,16 @@ impl Compiler {
         } else {
             // Unpack puts the first operand reference on top.
             let first = self.new_register();
+            let second = self.new_register();
             instructions.extend([
                 Code::Unpack,
+                Code::Deref,
                 Code::Store(first),
                 Code::Deref,
+                Code::Store(second),
                 Code::Push(Literal::Reference(first)),
+                Code::Deref,
+                Code::Push(Literal::Reference(second)),
                 Code::Deref,
                 operation,
             ]);
@@ -280,6 +285,7 @@ impl Compiler {
         self.emit(function, Code::Push(Literal::Function(label)));
         for register in captures {
             self.emit(function, Code::Push(Literal::Reference(register.clone())));
+            self.emit(function, Code::Deref);
         }
         self.emit(function, Code::Pack(captures.len()));
         self.emit(function, Code::Pack(2));
@@ -342,10 +348,21 @@ impl Compiler {
                 self.bind(from, new_func, &mut local_names);
                 self.compile_ast(*to, new_func, &mut local_names)?;
                 self.emit(new_func, Code::Deref);
+                let captures = captured_registers(&self.byte_code.0[new_func], names);
+                let local_captures: Vec<_> = captures
+                    .iter()
+                    .map(|_| self.new_register())
+                    .collect();
                 let instructions = self.byte_code.0.get_mut(new_func).unwrap();
-                let captures = captured_registers(instructions, names);
-                // Bind the captures immediately after unpacking them, before the explicit argument.
-                instructions.splice(1..1, captures.iter().cloned().map(Code::Store));
+                for instruction in instructions.iter_mut() {
+                    if let Code::Push(Literal::Reference(register)) = instruction {
+                        if let Some(index) = captures.iter().position(|capture| capture == register) {
+                            *register = local_captures[index];
+                        }
+                    }
+                }
+                // Bind captures after unpacking them, before the explicit argument.
+                instructions.splice(1..1, local_captures.into_iter().map(Code::Store));
                 self.emit_func(function, new_func, &captures);
             }
             CompilableAST::Const(c) => match c {
