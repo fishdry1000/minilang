@@ -22,15 +22,15 @@ fn run_inner(
     function: Function,
     stack: &mut Vec<Slot>,
     reg: &mut HashMap<Reg, Slot>,
-    packs: &mut Vec<Vec<Slot>>,
+    packs: &mut Vec<Box<[Slot]>>,
 ) -> Result<(), VMError> {
     let Some(function) = code.0.get(function) else {
         return Err(VMError::NoSuchFunction(function));
     };
 
     for c in function {
-        dbg!(&stack, &reg, &packs);
-        println!(">>>{c}");
+        // dbg!(&stack, &reg, &packs);
+        // println!(">>>{c}");
         match c {
             Code::Call => run_inner(
                 code,
@@ -47,7 +47,7 @@ fn run_inner(
                 if *i > stack.len() {
                     return Err(VMError::EmptyStack(Code::Pack(*i)));
                 }
-                packs.push(stack.split_off(stack.len() - i));
+                packs.push(stack.split_off(stack.len() - i).into_boxed_slice());
                 stack.push((packs.len() - 1) as u64);
             }
             Code::Deref => {
@@ -59,7 +59,10 @@ fn run_inner(
             Code::Unpack => {
                 let i = stack.pop().ok_or(VMError::EmptyStack(Code::Unpack))?;
                 let p = packs.get(i as usize).ok_or(VMError::NotAPack)?;
-                stack.extend(p);
+                stack.extend(p.iter().rev());
+            }
+            Code::Print => {
+                println!("{}", stack.pop().ok_or(VMError::EmptyStack(Code::Print))?)
             }
             Code::Add => todo!(),
             Code::Mul => todo!(),

@@ -18,6 +18,8 @@ pub enum Code {
     Deref,
     Unpack,
 
+    Print,
+
     Add,
     Mul,
     Sub,
@@ -33,6 +35,8 @@ impl fmt::Display for Code {
             Code::Pack(v) => write!(f, "pack   {v}"),
             Code::Deref => write!(f, "deref"),
             Code::Unpack => write!(f, "unpack"),
+
+            Code::Print => write!(f, "print"),
 
             Code::Add => write!(f, "add"),
             Code::Mul => write!(f, "mul"),
@@ -196,19 +200,52 @@ impl Pattern {
 struct Compiler {
     byte_code: ByteCode,
     next_register: usize,
-}
-
-fn builtin_instruction(s: &str) -> Option<Code> {
-    Some(match s {
-        "+" => Code::Add,
-        "*" => Code::Mul,
-        "-" => Code::Sub,
-        "/" => Code::Dev,
-        _ => return None,
-    })
+    builtins: HashMap<String, Function>,
 }
 
 impl Compiler {
+    fn new() -> Self {
+        Self {
+            byte_code: ByteCode::new(),
+            next_register: 0,
+            builtins: HashMap::new(),
+        }
+    }
+    fn builtin_function(&mut self, name: &str) -> Option<Function> {
+        if let Some(&function) = self.builtins.get(name) {
+            return Some(function);
+        }
+
+        let operation = match name {
+            "print" => Code::Print,
+            "+" => Code::Add,
+            "*" => Code::Mul,
+            "-" => Code::Sub,
+            "/" => Code::Dev,
+            _ => return None,
+        };
+
+        let mut instructions = vec![Code::Unpack, Code::Deref];
+        if matches!(operation, Code::Print) {
+            instructions.extend([Code::Print, Code::Pack(0)]);
+        } else {
+            // Unpack puts the first operand reference on top.
+            let first = self.new_register();
+            instructions.extend([
+                Code::Unpack,
+                Code::Store(first),
+                Code::Deref,
+                Code::Push(Literal::Reference(first)),
+                Code::Deref,
+                operation,
+            ]);
+        }
+
+        let function = self.new_function(instructions);
+        self.builtins.insert(name.to_owned(), function);
+        Some(function)
+    }
+
     fn new_function(&mut self, instructions: Vec<Code>) -> Function {
         self.byte_code.0.push(instructions);
         self.byte_code.0.len() - 1
@@ -265,12 +302,13 @@ impl Compiler {
             }
             Pattern::Name(name) => {
                 let reg = self.register_for(&name, names);
+                self.emit(function, Code::Deref);
                 self.emit(function, Code::Store(reg));
             }
         }
     }
 
-    // Every expression leaves one value on the stack.
+    // Every expression leaves one reference on the stack.
     fn compile_ast(
         &mut self,
         ast: CompilableAST,
@@ -279,22 +317,6 @@ impl Compiler {
     ) -> Result<(), CompileError> {
         Ok(match ast {
             CompilableAST::Call { left, right } => {
-                let builtin = match left.as_ref() {
-                    CompilableAST::Const(Const::Name(name)) if !names.contains_key(name) => {
-                        builtin_instruction(name)
-                    }
-                    _ => None,
-                };
-                if let Some(instruction) = builtin {
-                    self.compile_ast(*right, function, names)?;
-                    self.emit(function, Code::Deref);
-                    self.emit(function, Code::Unpack);
-                    self.emit(function, Code::Deref);
-                    self.emit(function, Code::Deref);
-                    self.emit(function, instruction);
-                    self.to_ref(function);
-                    return Ok(());
-                }
                 if matches!(
                     left.as_ref(),
                     CompilableAST::Const(Const::Int(_) | Const::Float(_) | Const::Str(_))
@@ -305,6 +327,7 @@ impl Compiler {
                 }
                 self.compile_ast(*left, function, names)?;
                 let callee = self.new_register();
+                self.emit(function, Code::Deref);
                 self.emit(function, Code::Store(callee.clone()));
                 self.compile_ast(*right, function, names)?;
                 self.emit(function, Code::Push(Literal::Reference(callee)));
@@ -318,6 +341,7 @@ impl Compiler {
                 let mut local_names = names.clone();
                 self.bind(from, new_func, &mut local_names);
                 self.compile_ast(*to, new_func, &mut local_names)?;
+                self.emit(new_func, Code::Deref);
                 let instructions = self.byte_code.0.get_mut(new_func).unwrap();
                 let captures = captured_registers(instructions, names);
                 // Bind the captures immediately after unpacking them, before the explicit argument.
@@ -333,17 +357,10 @@ impl Compiler {
                         self.emit(function, Code::Push(Literal::Reference(register.clone())))
                     }
                     None => {
-                        let instruction =
-                            builtin_instruction(&name).ok_or(CompileError::NameNotBound(name))?;
-                        let label = self.new_function(vec![
-                            Code::Unpack,
-                            Code::Deref,
-                            Code::Unpack,
-                            Code::Deref,
-                            Code::Deref,
-                            instruction,
-                        ]);
-                        self.emit_func(function, label, &[]);
+                        let func = self
+                            .builtin_function(&name)
+                            .ok_or(CompileError::NameNotBound(name))?;
+                        self.emit_func(function, func, &[]);
                     }
                 },
             },
@@ -385,10 +402,7 @@ fn captured_registers(instructions: &[Code], names: &HashMap<String, Reg>) -> Ve
 }
 
 pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
-    let mut compiler = Compiler {
-        byte_code: ByteCode::new(),
-        next_register: 0,
-    };
+    let mut compiler = Compiler::new();
     compiler.byte_code.0.insert(0, Vec::new());
     compiler.compile_ast(build(code)?, 0, &mut HashMap::new())?;
     compiler.byte_code.clean();
