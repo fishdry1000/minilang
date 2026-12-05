@@ -84,7 +84,7 @@ impl ByteCode {
         ByteCode(Vec::new())
     }
 
-    fn clean(&mut self) {
+    fn optimize(&mut self) {
         for codes in self.0.iter_mut() {
             loop {
                 let mut reference_counts = HashMap::new();
@@ -158,7 +158,7 @@ impl ByteCode {
 impl fmt::Display for ByteCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (k, v) in self.0.iter().enumerate() {
-            writeln!(f, "{k}:")?;
+            writeln!(f, "@{k}:")?;
             for c in v {
                 writeln!(f, "    {c}")?
             }
@@ -349,14 +349,12 @@ impl Compiler {
                 self.compile_ast(*to, new_func, &mut local_names)?;
                 self.emit(new_func, Code::Deref);
                 let captures = captured_registers(&self.byte_code.0[new_func], names);
-                let local_captures: Vec<_> = captures
-                    .iter()
-                    .map(|_| self.new_register())
-                    .collect();
+                let local_captures: Vec<_> = captures.iter().map(|_| self.new_register()).collect();
                 let instructions = self.byte_code.0.get_mut(new_func).unwrap();
                 for instruction in instructions.iter_mut() {
                     if let Code::Push(Literal::Reference(register)) = instruction {
-                        if let Some(index) = captures.iter().position(|capture| capture == register) {
+                        if let Some(index) = captures.iter().position(|capture| capture == register)
+                        {
                             *register = local_captures[index];
                         }
                     }
@@ -422,7 +420,7 @@ pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
     let mut compiler = Compiler::new();
     compiler.byte_code.0.insert(0, Vec::new());
     compiler.compile_ast(build(code)?, 0, &mut HashMap::new())?;
-    compiler.byte_code.clean();
+    compiler.byte_code.optimize();
     Ok(compiler.byte_code)
 }
 
