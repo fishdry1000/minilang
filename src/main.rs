@@ -1,8 +1,13 @@
+use anyhow::anyhow;
 use minilang::{compiler, lexer, parser, vm};
 use std::fs;
 
 fn main() -> anyhow::Result<()> {
-    let content = fs::read_to_string("examples/add.mini")?;
+    let arg = std::env::args()
+        .skip(1)
+        .next()
+        .ok_or(anyhow!("expect path"))?;
+    let content = fs::read_to_string(arg)?;
 
     let tokens = lexer::tokenize(&content)?;
 

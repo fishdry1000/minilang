@@ -1,0 +1,8 @@
+a = 3,
+inc = n -> n + a,
+print(inc 1),
+apply = (f, x) -> f x,
+print(apply(inc, 67)),
+
+// 4
+// 70

@@ -107,6 +107,11 @@ enum ResolvedAST {
     Reference(Reg),
     Builtin(String),
     Tuple(Vec<Self>),
+    Union {
+        value: Box<Self>,
+        index: usize,
+        len: usize,
+    },
     Bind {
         pattern: ResolvedPattern,
         initializers: Vec<(Reg, Reg)>,
@@ -351,9 +356,11 @@ impl Compiler {
                     .map(|item| self.resolve(item, scope))
                     .collect::<Result<_, _>>()?,
             ),
-            received @ ASTKind::Union { .. } => {
-                return Err(CompileError::UnexpectType { received });
-            }
+            ASTKind::Union { value, index, len } => ResolvedAST::Union {
+                value: Box::new(self.resolve(*value, scope)?),
+                index,
+                len,
+            },
         })
     }
 
@@ -467,6 +474,16 @@ impl Compiler {
                     self.compile_ast(item, function);
                 }
                 self.allocate(function, len);
+                self.allocate(function, 1);
+            }
+            ResolvedAST::Union {
+                value,
+                index,
+                len: _,
+            } => {
+                self.emit(function, Code::Push(Literal::Int(index as i64)));
+                self.compile_ast(*value, function);
+                self.allocate(function, 2);
                 self.allocate(function, 1);
             }
             ResolvedAST::Bind {
