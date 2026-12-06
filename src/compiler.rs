@@ -214,6 +214,7 @@ impl Compiler {
             builtins: HashMap::new(),
         }
     }
+
     fn builtin_function(&mut self, name: &str) -> Option<Function> {
         if let Some(&function) = self.builtins.get(name) {
             return Some(function);
@@ -505,6 +506,6 @@ pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
 fn pattern_and_value(argument: AST) -> Result<[AST; 2], CompileError> {
     match argument.value {
         ASTKind::Tuple(items) if items.len() == 2 => Ok(items.try_into().unwrap()),
-        received => Err(CompileError::UnexpectTypeError { received }),
+        received => Err(CompileError::UnexpectType { received }),
     }
 }

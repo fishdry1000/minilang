@@ -25,9 +25,9 @@ pub enum LexerError {
 #[derive(Debug, Error)]
 pub enum ParserError {
     #[error("not closed: {0:?}")]
-    NotClosedError(Range<usize>),
+    NotClosed(Range<usize>),
     #[error("extra close: {0:?}")]
-    ExtraCloseError(Range<usize>),
+    ExtraClose(Range<usize>),
     #[error("nothing to separate: {0:?}")]
     NothingToSeparate(Range<usize>),
     #[error("expected a union member after '|': {0:?}")]
@@ -39,7 +39,7 @@ pub enum CompileError {
     #[error("pattern error")]
     PatternError,
     #[error("mismatched type: received: {received:?}")]
-    UnexpectTypeError { received: ASTKind },
+    UnexpectType { received: ASTKind },
     #[error("name not bound: {0}")]
     NameNotBound(String),
     #[error("not callable")]
@@ -50,8 +50,8 @@ pub enum CompileError {
 pub enum VMError {
     #[error("no such function: {0}")]
     NoSuchFunction(Function),
-    #[error("no such register: {0}")]
-    NoSuchRegister(Reg),
     #[error("empty stack error: {0}")]
     EmptyStack(Code),
+    #[error("out of bound: {0}")]
+    RegisterOutOfBound(Reg),
 }

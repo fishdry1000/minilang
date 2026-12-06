@@ -121,8 +121,8 @@ impl Parser {
                 node.span = open.start..close.span.end;
                 self.position += 1;
             }
-            (Some(open), None) => return Err(ParserError::NotClosedError(open)),
-            (None, Some(close)) => return Err(ParserError::ExtraCloseError(close.span.clone())),
+            (Some(open), None) => return Err(ParserError::NotClosed(open)),
+            (None, Some(close)) => return Err(ParserError::ExtraClose(close.span.clone())),
             (None, None) => {}
         }
         Ok(node)

@@ -6,8 +6,8 @@
 // a = 1,
 // print((n -> n + a) 40),
 // print(apply(n -> n + a, 40))
-a = 1, a(), x -> x, print a
-//x = (x, 1000),
-//(a, b) = x,
-//(c, d) = a,
-//print d
+// a = 1, a(), x -> x, print a
+x = (x, 1000),
+(a, b) = x,
+(c, d) = a,
+print d

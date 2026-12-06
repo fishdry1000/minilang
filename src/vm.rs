@@ -1,12 +1,10 @@
-use std::collections::HashMap;
-
 use crate::{
     compiler::{ByteCode, Code, Function, Reg},
     error::VMError,
 };
 
 pub fn run(code: &ByteCode) -> Result<(), VMError> {
-    run_inner(code, 0, &mut Vec::new(), &mut HashMap::new())
+    run_inner(code, 0, &mut Vec::new(), &mut vec![0u64; 1024])
 }
 
 type Slot = u64;
@@ -15,7 +13,7 @@ fn run_inner(
     code: &ByteCode,
     function: Function,
     stack: &mut Vec<Slot>,
-    reg: &mut HashMap<Reg, Slot>,
+    reg: &mut Vec<Slot>,
 ) -> Result<(), VMError> {
     let Some(function) = code.0.get(function) else {
         return Err(VMError::NoSuchFunction(function));
@@ -34,13 +32,14 @@ fn run_inner(
             Code::Store => {
                 let address = stack.pop().ok_or(VMError::EmptyStack(Code::Store))? as Reg;
                 let value = stack.pop().ok_or(VMError::EmptyStack(Code::Store))?;
-                reg.insert(address, value);
+                *reg.get_mut(address)
+                    .ok_or(VMError::RegisterOutOfBound(address))? = value;
             }
             Code::Deref => {
-                let l = stack.last_mut().ok_or(VMError::EmptyStack(Code::Deref))?;
-                *l = *reg
-                    .get(&(*l as usize))
-                    .ok_or(VMError::NoSuchRegister(*l as usize))?
+                let address = stack.last_mut().ok_or(VMError::EmptyStack(Code::Deref))?;
+                *address = *reg
+                    .get(*address as usize)
+                    .ok_or(VMError::RegisterOutOfBound(*address as usize))?
             }
             Code::Print => {
                 println!("{}", stack.pop().ok_or(VMError::EmptyStack(Code::Print))?)
