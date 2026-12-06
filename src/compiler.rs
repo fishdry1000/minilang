@@ -351,7 +351,9 @@ impl Compiler {
                     .map(|item| self.resolve(item, scope))
                     .collect::<Result<_, _>>()?,
             ),
-            ASTKind::Union(_) => todo!(),
+            received @ ASTKind::Union { .. } => {
+                return Err(CompileError::UnexpectType { received });
+            }
         })
     }
 

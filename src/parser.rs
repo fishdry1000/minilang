@@ -7,10 +7,17 @@ use crate::{
 
 #[derive(Debug, PartialEq)]
 pub enum ASTKind {
-    Call { left: Box<AST>, right: Box<AST> },
+    Call {
+        left: Box<AST>,
+        right: Box<AST>,
+    },
     Const(Const),
     Tuple(Vec<AST>),
-    Union(Vec<AST>),
+    Union {
+        value: Box<AST>,
+        index: usize,
+        len: usize,
+    },
 }
 
 pub type AST = Spanned<ASTKind>;
@@ -27,10 +34,16 @@ enum Combine {
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Separator {
-    Comma,
-    Pipe,
+fn pipe_count(token: &Token) -> usize {
+    match &token.value {
+        TokenKind::Pipe => 1,
+        TokenKind::Const(Const::Name(name)) if name == "||" => 2,
+        _ => 0,
+    }
+}
+
+fn is_atom(token: &Token) -> bool {
+    pipe_count(token) == 0 && matches!(token.value, TokenKind::Const(_) | TokenKind::Open)
 }
 
 fn sugar(name: &str) -> Option<Sugar> {
@@ -101,15 +114,8 @@ impl Parser {
         self.tokens.get(self.position + 1)
     }
 
-    fn starts_atom(&self) -> bool {
-        matches!(
-            self.peek().map(|token| &token.value),
-            Some(TokenKind::Const(_) | TokenKind::Open)
-        )
-    }
-
     fn parse_sequence(&mut self, open: Option<Range<usize>>) -> Result<AST, ParserError> {
-        let mut node = self.parse_separated(Separator::Comma)?.unwrap_or(AST {
+        let mut node = self.parse_tuple()?.unwrap_or(AST {
             value: ASTKind::Tuple(Vec::new()),
             span: 0..0,
         });
@@ -128,44 +134,23 @@ impl Parser {
         Ok(node)
     }
 
-    fn parse_separated(&mut self, separator: Separator) -> Result<Option<AST>, ParserError> {
-        let (delimiter, build, parse_item): (_, fn(Vec<AST>) -> ASTKind, fn(&mut Self) -> _) =
-            match separator {
-                Separator::Comma => (TokenKind::Comma, ASTKind::Tuple, |parser| {
-                    parser.parse_separated(Separator::Pipe)
-                }),
-                Separator::Pipe => (TokenKind::Pipe, ASTKind::Union, Self::parse_optional_expr),
-            };
-        let mut current = parse_item(self)?;
+    fn parse_tuple(&mut self) -> Result<Option<AST>, ParserError> {
+        let mut current = self.parse_union()?;
         let mut items = Vec::new();
         let mut span = None;
 
-        while let Some(token) = self.peek().filter(|token| token.value == delimiter) {
+        while let Some(token) = self.peek().filter(|token| token.value == TokenKind::Comma) {
             let delimiter_span = token.span.clone();
             let Some(left) = current.take() else {
-                return Err(ParserError::NothingToSeparate(delimiter_span));
+                return Err(ParserError::MissingTupleMember(delimiter_span));
             };
             self.position += 1;
-            let right = parse_item(self)?;
+            let right = self.parse_union()?;
 
-            if separator == Separator::Pipe
-                && right.is_none()
-                && self.peek().is_some_and(|token| token.value == delimiter)
-            {
-                return Err(ParserError::MissingUnionMember(delimiter_span));
-            }
-
-            let is_first_item = span.is_none();
             span.get_or_insert_with(|| left.span.clone()).end = right
                 .as_ref()
                 .map_or(delimiter_span.end, |node| node.span.end);
-            match left {
-                AST {
-                    value: ASTKind::Union(variants),
-                    ..
-                } if separator == Separator::Pipe && is_first_item => items = variants,
-                _ => items.push(left),
-            }
+            items.push(left);
             current = right;
         }
 
@@ -174,17 +159,52 @@ impl Parser {
         };
         items.extend(current);
         Ok(Some(AST {
-            value: build(items),
+            value: ASTKind::Tuple(items),
             span,
         }))
     }
 
-    fn parse_optional_expr(&mut self) -> Result<Option<AST>, ParserError> {
-        if self.starts_atom() {
-            Ok(Some(self.parse_expr(0)?))
-        } else {
-            Ok(None)
+    fn consume_pipes(&mut self) -> usize {
+        let mut count = 0;
+        while let Some(token) = self.peek() {
+            let pipes = pipe_count(token);
+            if pipes == 0 {
+                break;
+            }
+            count += pipes;
+            self.position += 1;
         }
+        count
+    }
+
+    fn parse_union(&mut self) -> Result<Option<AST>, ParserError> {
+        let start = self.position;
+        let index = self.consume_pipes();
+        if !self.peek().is_some_and(is_atom) {
+            if index == 0 {
+                return Ok(None);
+            }
+            let span = self.tokens[start].span.start..self.tokens[self.position - 1].span.end;
+            return Err(ParserError::MissingUnionMember(span));
+        }
+
+        let value = self.parse_expr(0)?;
+        let trailing = self.consume_pipes();
+        if index == 0 && trailing == 0 {
+            return Ok(Some(value));
+        }
+        if let Some(token) = self.peek().filter(|token| is_atom(token)) {
+            return Err(ParserError::ExtraUnionMember(token.span.clone()));
+        }
+
+        Ok(Some(AST {
+            value: ASTKind::Union {
+                value: Box::new(value),
+                index,
+                len: index + 1 + trailing,
+            },
+            span: self.tokens[start].span.start..self.tokens[self.position - 1].span.end,
+        }))
     }
 
     fn parse_expr(&mut self, min_precedence: usize) -> Result<AST, ParserError> {
@@ -216,7 +236,7 @@ impl Parser {
                         span,
                     }
                 };
-            } else if self.starts_atom() {
+            } else if self.peek().is_some_and(is_atom) {
                 let right = self.parse_atom()?;
                 let span = left.span.start..right.span.end;
                 left = AST {
@@ -243,10 +263,7 @@ impl Parser {
             return None;
         };
         let Sugar { combine, priority } = sugar(name)?;
-        if !matches!(
-            self.peek_next().map(|token| &token.value),
-            Some(TokenKind::Const(_) | TokenKind::Open)
-        ) {
+        if !self.peek_next().is_some_and(is_atom) {
             return None;
         }
 
@@ -284,7 +301,7 @@ mod tests {
         Call(Box<TestAst>, Box<TestAst>),
         Const(Const),
         Tuple(Vec<TestAst>),
-        Union(Vec<TestAst>),
+        Union(Box<TestAst>, usize, usize),
     }
 
     impl From<AST> for TestAst {
@@ -293,7 +310,7 @@ mod tests {
                 ASTKind::Call { left, right } => call((*left).into(), (*right).into()),
                 ASTKind::Const(value) => Self::Const(value),
                 ASTKind::Tuple(items) => Self::Tuple(items.into_iter().map(Self::from).collect()),
-                ASTKind::Union(items) => Self::Union(items.into_iter().map(Self::from).collect()),
+                ASTKind::Union { value, index, len } => union((*value).into(), index, len),
             }
         }
     }
@@ -306,8 +323,8 @@ mod tests {
         TestAst::Tuple(items)
     }
 
-    fn union(items: Vec<TestAst>) -> TestAst {
-        TestAst::Union(items)
+    fn union(value: TestAst, index: usize, len: usize) -> TestAst {
+        TestAst::Union(Box::new(value), index, len)
     }
 
     fn call(left: TestAst, right: TestAst) -> TestAst {
@@ -339,7 +356,6 @@ mod tests {
             ("a-b-c", "-(-(a, b), c)"),
             ("a/b%c", "%(/(a, b), c)"),
             ("a^b^c", "^(a, ^(b, c))"),
-            ("a==b&&c!=d||e", "||( &&( ==(a, b), !=(c, d)), e)"),
             ("a<=b+c", "<=(a, +(b, c))"),
             ("-a", "- a"),
             ("!a", "! a"),
@@ -349,6 +365,13 @@ mod tests {
             assert_eq!(parse_source(infix), parse_source(prefix), "{infix}");
         }
         assert_eq!(parse_source("*"), name("*"));
+        assert_eq!(
+            parse_source("a==b&&c!=d||e"),
+            call(
+                name("||"),
+                tuple(vec![parse_source("a==b&&c!=d"), name("e")])
+            ),
+        );
         assert_eq!(parse_source("f *"), call(name("f"), name("*")));
         assert_eq!(
             parse_source("* (a, b)"),
@@ -412,80 +435,44 @@ mod tests {
 
     #[test]
     fn parse_pipe() {
-        assert_eq!(parse_source("(a |)"), union(vec![name("a")]));
-        assert_eq!(parse_source("a |"), union(vec![name("a")]));
-        assert_eq!(parse_source("a | b"), union(vec![name("a"), name("b")]));
-        assert_eq!(parse_source("a | b |"), union(vec![name("a"), name("b")]),);
+        for (source, index, len) in [
+            ("|a", 1, 2),
+            ("|||a|", 3, 5),
+            ("||a", 2, 3),
+            ("a||", 0, 3),
+            ("(a |)", 0, 2),
+            ("| | a | |", 2, 5),
+        ] {
+            assert_eq!(
+                parse_source(source),
+                union(name("a"), index, len),
+                "{source}"
+            );
+        }
         assert_eq!(
-            parse_source("(a | b | c)"),
-            union(vec![name("a"), name("b"), name("c")]),
+            parse_source("f(|x)"),
+            call(name("f"), union(name("x"), 1, 2)),
         );
+        assert_eq!(parse_source("|(|a)|"), union(union(name("a"), 1, 2), 1, 3),);
         assert_eq!(
-            parse_source("(a | b) | c"),
-            union(vec![name("a"), name("b"), name("c")]),
-        );
-        assert_eq!(
-            parse_source("a | (b | c)"),
-            union(vec![name("a"), union(vec![name("b"), name("c")])]),
-        );
-        assert_eq!(
-            parse_source("a|(b|c)|d"),
-            union(vec![
-                name("a"),
-                union(vec![name("b"), name("c")]),
-                name("d"),
-            ]),
-        );
-        assert_eq!(
-            parse_source("a | b | ()"),
-            union(vec![name("a"), name("b"), tuple(vec![])]),
-        );
-        assert_eq!(
-            parse_source("f(x | y)"),
-            call(name("f"), union(vec![name("x"), name("y")])),
-        );
-        assert_eq!(
-            parse_source("(x | y)f"),
-            call(union(vec![name("x"), name("y")]), name("f")),
-        );
-        assert_eq!(
-            parse_source("() | ()"),
-            union(vec![tuple(vec![]), tuple(vec![])]),
+            parse_source("||(a, b)|"),
+            union(tuple(vec![name("a"), name("b")]), 2, 4),
         );
     }
 
     #[test]
     fn parse_comma_pipe() {
         assert_eq!(
-            parse_source("a | , b"),
-            tuple(vec![union(vec![name("a")]), name("b")]),
-        );
-        assert_eq!(
-            parse_source("a | b,"),
-            tuple(vec![union(vec![name("a"), name("b")])]),
-        );
-        assert_eq!(
-            parse_source("a, b | c"),
-            tuple(vec![name("a"), union(vec![name("b"), name("c")])])
-        );
-        assert_eq!(
-            parse_source("a | b, c"),
-            tuple(vec![union(vec![name("a"), name("b")]), name("c")])
-        );
-        assert_eq!(
-            parse_source("a | b, c | d"),
+            parse_source("a|, |||b|, c,"),
             tuple(vec![
-                union(vec![name("a"), name("b")]),
-                union(vec![name("c"), name("d")])
-            ])
+                union(name("a"), 0, 2),
+                union(name("b"), 3, 5),
+                name("c")
+            ]),
         );
         assert_eq!(
-            parse_source("a, b | c, d"),
-            tuple(vec![
-                name("a"),
-                union(vec![name("b"), name("c")]),
-                name("d")
-            ])
+            parse_source("a,|b"),
+            tuple(vec![name("a"), union(name("b"), 1, 2)]),
         );
     }
 
@@ -493,26 +480,29 @@ mod tests {
     fn parse_separator_boundaries() {
         for (source, expected_span) in [
             ("a,", 0..2),
-            ("a | b,", 0..6),
+            (" |a||,", 1..6),
             ("a |", 0..3),
             ("(a |)", 0..5),
+            (" |||a| ", 1..6),
         ] {
             let ast = parse(lexer::tokenize(source).unwrap()).unwrap();
             assert_eq!(ast.span, expected_span, "{source}");
         }
-        for (source, expected_span) in [("|a", 0..1), (",a", 0..1), ("a,,b", 2..3), ("a,|b", 2..3)]
-        {
+        for (source, expected_span) in [(",a", 0..1), ("a,,b", 2..3)] {
             let error = parse(lexer::tokenize(source).unwrap()).unwrap_err();
             assert!(
-                matches!(error, ParserError::NothingToSeparate(span) if span == expected_span),
+                matches!(error, ParserError::MissingTupleMember(span) if span == expected_span),
                 "{source}"
             );
         }
     }
 
     #[test]
-    fn reject_consecutive_pipes() {
+    fn reject_invalid_unions() {
+        let error = parse(lexer::tokenize("|||").unwrap()).unwrap_err();
+        assert!(matches!(error, ParserError::MissingUnionMember(span) if span == (0..3)));
+
         let error = parse(lexer::tokenize("a | | b").unwrap()).unwrap_err();
-        assert!(matches!(error, ParserError::MissingUnionMember(span) if span == (2..3)));
+        assert!(matches!(error, ParserError::ExtraUnionMember(span) if span == (6..7)));
     }
 }

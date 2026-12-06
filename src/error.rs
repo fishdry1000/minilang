@@ -28,10 +28,12 @@ pub enum ParserError {
     NotClosed(Range<usize>),
     #[error("extra close: {0:?}")]
     ExtraClose(Range<usize>),
-    #[error("nothing to separate: {0:?}")]
-    NothingToSeparate(Range<usize>),
-    #[error("expected a union member after '|': {0:?}")]
+    #[error("expected a tuple member: {0:?}")]
+    MissingTupleMember(Range<usize>),
+    #[error("expected a union member: {0:?}")]
     MissingUnionMember(Range<usize>),
+    #[error("unexpected extra union member: {0:?}")]
+    ExtraUnionMember(Range<usize>),
 }
 
 #[derive(Debug, Error)]
