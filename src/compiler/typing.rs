@@ -47,6 +47,13 @@ pub(super) struct CallPlan {
 #[derive(Default)]
 pub(super) struct TypeAnalysis {
     pub calls: Vec<CallPlan>,
+    pub patterns: HashMap<usize, BindingPattern>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum BindingPattern {
+    Name(String),
+    Tuple(Vec<Self>),
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +70,7 @@ struct Inferencer {
     environment: HashMap<String, Scheme>,
     calls: Vec<CallConstraint>,
     call_plans: Vec<CallPlan>,
+    patterns: HashMap<usize, BindingPattern>,
     current_lambda: Option<usize>,
 }
 
@@ -293,8 +301,8 @@ impl Inferencer {
         let [pattern, body] = pattern_and_value(argument)?;
         let outer = self.environment.clone();
         let previous_lambda = self.current_lambda.replace(ast.node_id);
-        let parameter_type = self.pattern_type(&pattern)?;
-        self.bind_pattern(&pattern, &parameter_type)?;
+        let pattern = self.resolve_pattern(&pattern)?;
+        let parameter_type = self.bind_new_pattern(&pattern);
         let result = self.infer(&body)?;
         self.environment = outer;
         self.current_lambda = previous_lambda;
@@ -303,12 +311,16 @@ impl Inferencer {
 
     fn infer_binding(&mut self, argument: &AST) -> Result<Type, CompileError> {
         let [pattern, value] = pattern_and_value(argument)?;
-        let names = pattern_names(pattern)?;
+        let pattern = self.resolve_pattern(pattern)?;
+        let name = match &pattern {
+            BindingPattern::Name(name) => Some(name.clone()),
+            BindingPattern::Tuple(_) => None,
+        };
         let outer = self.environment.clone();
-        if names.len() == 1 && matches!(pattern.value, ASTKind::Const(Const::Name(_))) {
+        if let Some(name) = &name {
             let placeholder = self.fresh();
             self.environment.insert(
-                names[0].clone(),
+                name.clone(),
                 Scheme {
                     quantified: HashSet::new(),
                     ty: placeholder,
@@ -318,14 +330,12 @@ impl Inferencer {
         }
         let start = self.calls.len();
         let ty = self.infer(&value)?;
-        self.bind_pattern(&pattern, &ty)?;
         let pending = self.calls.split_off(start);
-        let bindings = self.pattern_binding_types(pattern, &ty)?;
         self.environment = outer;
-        if names.len() == 1 {
-            self.environment
-                .insert(names[0].clone(), self.generalize(ty, pending));
+        if let Some(name) = name {
+            self.environment.insert(name, self.generalize(ty, pending));
         } else {
+            let bindings = self.pattern_binding_types(&pattern, &ty)?;
             self.calls.extend(pending);
             for (name, ty) in bindings {
                 self.environment.insert(
@@ -341,14 +351,20 @@ impl Inferencer {
         Ok(Type::Unit)
     }
 
+    fn resolve_pattern(&mut self, pattern: &AST) -> Result<BindingPattern, CompileError> {
+        let resolved = parse_pattern(pattern)?;
+        self.patterns.insert(pattern.node_id, resolved.clone());
+        Ok(resolved)
+    }
+
     fn pattern_binding_types(
         &self,
-        pattern: &AST,
+        pattern: &BindingPattern,
         ty: &Type,
     ) -> Result<Vec<(String, Type)>, CompileError> {
-        match &pattern.value {
-            ASTKind::Const(Const::Name(name)) => Ok(vec![(name.clone(), self.resolve(ty))]),
-            ASTKind::Tuple(patterns) => {
+        match pattern {
+            BindingPattern::Name(name) => Ok(vec![(name.clone(), self.resolve(ty))]),
+            BindingPattern::Tuple(patterns) => {
                 let Type::Tuple(types) = self.resolve(ty) else {
                     return Err(type_error("tuple pattern requires a tuple value"));
                 };
@@ -363,26 +379,13 @@ impl Inferencer {
                         Ok(bindings)
                     })
             }
-            _ => Err(CompileError::PatternError),
         }
     }
 
-    fn pattern_type(&mut self, pattern: &AST) -> Result<Type, CompileError> {
-        match &pattern.value {
-            ASTKind::Const(Const::Name(_)) => Ok(self.fresh()),
-            ASTKind::Tuple(items) => Ok(Type::Tuple(
-                items
-                    .iter()
-                    .map(|item| self.pattern_type(item))
-                    .collect::<Result<_, _>>()?,
-            )),
-            _ => Err(CompileError::PatternError),
-        }
-    }
-
-    fn bind_pattern(&mut self, pattern: &AST, ty: &Type) -> Result<(), CompileError> {
-        match &pattern.value {
-            ASTKind::Const(Const::Name(name)) => {
+    fn bind_new_pattern(&mut self, pattern: &BindingPattern) -> Type {
+        match pattern {
+            BindingPattern::Name(name) => {
+                let ty = self.fresh();
                 self.environment.insert(
                     name.clone(),
                     Scheme {
@@ -391,21 +394,14 @@ impl Inferencer {
                         calls: Vec::new(),
                     },
                 );
-                Ok(())
+                ty
             }
-            ASTKind::Tuple(items) => {
-                let Type::Tuple(types) = self.resolve(ty) else {
-                    return Err(type_error("tuple pattern requires a tuple value"));
-                };
-                if items.len() != types.len() {
-                    return Err(type_error("tuple pattern length does not match value"));
-                }
-                for (item, ty) in items.iter().zip(&types) {
-                    self.bind_pattern(item, ty)?;
-                }
-                Ok(())
-            }
-            _ => Err(CompileError::PatternError),
+            BindingPattern::Tuple(items) => Type::Tuple(
+                items
+                    .iter()
+                    .map(|item| self.bind_new_pattern(item))
+                    .collect(),
+            ),
         }
     }
 
@@ -518,6 +514,16 @@ fn type_error(message: impl Into<String>) -> CompileError {
     CompileError::TypeError(message.into())
 }
 
+fn parse_pattern(pattern: &AST) -> Result<BindingPattern, CompileError> {
+    match &pattern.value {
+        ASTKind::Const(Const::Name(name)) => Ok(BindingPattern::Name(name.clone())),
+        ASTKind::Tuple(items) => Ok(BindingPattern::Tuple(
+            items.iter().map(parse_pattern).collect::<Result<_, _>>()?,
+        )),
+        _ => Err(CompileError::PatternError),
+    }
+}
+
 fn replace_variables(ty: &Type, replacements: &HashMap<usize, Type>) -> Type {
     match ty {
         Type::Var(variable) => replacements
@@ -553,23 +559,13 @@ fn pattern_and_value(argument: &AST) -> Result<[&AST; 2], CompileError> {
     }
 }
 
-fn pattern_names(pattern: &AST) -> Result<Vec<String>, CompileError> {
-    match &pattern.value {
-        ASTKind::Const(Const::Name(name)) => Ok(vec![name.clone()]),
-        ASTKind::Tuple(items) => items.iter().try_fold(Vec::new(), |mut names, item| {
-            names.extend(pattern_names(item)?);
-            Ok(names)
-        }),
-        _ => Err(CompileError::PatternError),
-    }
-}
-
 pub(super) fn analyze(ast: &AST) -> Result<TypeAnalysis, CompileError> {
     let mut inferencer = Inferencer::default();
     inferencer.infer(ast)?;
     inferencer.solve_calls()?;
     Ok(TypeAnalysis {
         calls: inferencer.call_plans,
+        patterns: inferencer.patterns,
     })
 }
 
@@ -651,5 +647,10 @@ mod tests {
     fn rejects_incompatible_function_arguments() {
         let error = check_source("+ 1").unwrap_err();
         assert!(error.to_string().contains("cannot unify"));
+    }
+
+    #[test]
+    fn binds_single_element_tuple_patterns_to_their_element_type() {
+        run_source("= ((x,), (42,)), print x").unwrap();
     }
 }

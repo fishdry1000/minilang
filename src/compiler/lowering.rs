@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     compiler::{
         Capture, Literal, Reg, RegisterAllocator, builtin_operation,
-        typing::{CallPlan, TypeAnalysis},
+        typing::{BindingPattern, CallPlan, TypeAnalysis},
     },
     error::CompileError,
     lexer::Const,
@@ -56,20 +56,16 @@ pub(super) enum Pattern {
 }
 
 impl Pattern {
-    fn resolve(
-        pattern: AST,
-        register_for: &mut impl FnMut(String) -> Reg,
-    ) -> Result<Self, CompileError> {
-        Ok(match pattern.value {
-            ASTKind::Tuple(items) => Self::Tuple(
+    fn resolve(pattern: &BindingPattern, register_for: &mut impl FnMut(String) -> Reg) -> Self {
+        match pattern {
+            BindingPattern::Tuple(items) => Self::Tuple(
                 items
                     .into_iter()
                     .map(|item| Self::resolve(item, register_for))
-                    .collect::<Result<_, _>>()?,
+                    .collect(),
             ),
-            ASTKind::Const(Const::Name(name)) => Self::Register(register_for(name)),
-            _ => return Err(CompileError::PatternError),
-        })
+            BindingPattern::Name(name) => Self::Register(register_for(name.clone())),
+        }
     }
 }
 
@@ -226,7 +222,11 @@ fn resolve_transform(
     ra: &mut RegisterAllocator,
 ) -> Result<LoweredAST, CompileError> {
     let mut local = scope.child();
-    let parameter = Pattern::resolve(parameter, &mut |name| local.binding(name, ra))?;
+    let binding_pattern = analysis
+        .patterns
+        .get(&parameter.node_id)
+        .ok_or(CompileError::PatternError)?;
+    let parameter = Pattern::resolve(binding_pattern, &mut |name| local.binding(name, ra));
     let body = Box::new(lower_inner(body, &mut local, analysis, ra)?);
     let mut instances: Vec<_> = analysis
         .calls
@@ -261,12 +261,16 @@ fn resolve_bind(
     ra: &mut RegisterAllocator,
 ) -> Result<LoweredAST, CompileError> {
     let mut initializers = Vec::new();
-    let pattern = Pattern::resolve(pattern, &mut |name| {
+    let binding_pattern = analysis
+        .patterns
+        .get(&pattern.node_id)
+        .ok_or(CompileError::PatternError)?;
+    let pattern = Pattern::resolve(binding_pattern, &mut |name| {
         let target = scope.binding(name, ra);
         // Seed the binding before resolving its value, allowing recursive references.
         initializers.push((scope.read(target, ra), target));
         target
-    })?;
+    });
     let value = Box::new(lower_inner(value, scope, analysis, ra)?);
     Ok(LoweredAST::Bind {
         pattern,
