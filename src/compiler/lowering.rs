@@ -10,23 +10,17 @@ use crate::{
     parser::{AST, ASTKind},
 };
 
-type SpanKey = (usize, usize);
-
-fn span_key(span: &std::ops::Range<usize>) -> SpanKey {
-    (span.start, span.end)
-}
-
 #[derive(Clone)]
 pub(super) enum LoweredAST {
     Call {
-        span: std::ops::Range<usize>,
+        node_id: usize,
         callee: Box<Self>,
         argument: Box<Self>,
         plans: Vec<CallPlan>,
     },
     Transform {
-        span: std::ops::Range<usize>,
-        instances: Vec<std::ops::Range<usize>>,
+        node_id: usize,
+        instances: Vec<usize>,
         parameter: Pattern,
         body: Box<Self>,
         captures: Vec<Capture>,
@@ -51,8 +45,8 @@ pub(super) enum LoweredAST {
 
 #[derive(Clone)]
 pub(super) struct Specialization {
-    pub owner: std::ops::Range<usize>,
-    pub instance: std::ops::Range<usize>,
+    pub owner: usize,
+    pub instance: usize,
 }
 
 #[derive(Clone)]
@@ -84,7 +78,7 @@ struct Scope {
     bindings: HashMap<String, Reg>,
     outer_registers: HashSet<Reg>,
     captures: Vec<Capture>,
-    function_templates: HashMap<SpanKey, usize>,
+    function_templates: HashMap<usize, usize>,
 }
 
 impl Scope {
@@ -141,7 +135,7 @@ fn lower_inner(
 ) -> Result<LoweredAST, CompileError> {
     Ok(match ast.value {
         ASTKind::Call { left, right } => {
-            return resolve_call(*left, *right, ast.span, scope, analysis, ra);
+            return resolve_call(*left, *right, ast.node_id, scope, analysis, ra);
         }
         ASTKind::Const(value) => match value {
             Const::Int(value) => LoweredAST::Literal(Literal::Int(value)),
@@ -153,13 +147,13 @@ fn lower_inner(
                     let specialization = analysis
                         .calls
                         .iter()
-                        .filter(|plan| plan.instance.as_ref() == Some(&ast.span))
+                        .filter(|plan| plan.instance == Some(ast.node_id))
                         .find_map(|plan| {
                             let owner = plan.owner.as_ref()?;
-                            scope.function_templates.get(&span_key(owner))?;
+                            scope.function_templates.get(owner)?;
                             Some(Specialization {
-                                owner: owner.clone(),
-                                instance: ast.span.clone(),
+                                owner: *owner,
+                                instance: ast.node_id,
                             })
                         });
                     LoweredAST::Reference {
@@ -187,7 +181,7 @@ fn lower_inner(
 fn resolve_call(
     callee: AST,
     argument: AST,
-    span: std::ops::Range<usize>,
+    node_id: usize,
     scope: &mut Scope,
     analysis: &TypeAnalysis,
     ra: &mut RegisterAllocator,
@@ -197,7 +191,7 @@ fn resolve_call(
             "$" => return Err(CompileError::PatternError),
             "->" => {
                 let [parameter, body] = pattern_and_value(argument)?;
-                return resolve_transform(span, parameter, body, scope, analysis, ra);
+                return resolve_transform(node_id, parameter, body, scope, analysis, ra);
             }
             "=" => {
                 let [pattern, value] = pattern_and_value(argument)?;
@@ -212,11 +206,11 @@ fn resolve_call(
     let plans: Vec<CallPlan> = analysis
         .calls
         .iter()
-        .filter(|plan| plan.span == span)
+        .filter(|plan| plan.node_id == node_id)
         .cloned()
         .collect();
     Ok(LoweredAST::Call {
-        span,
+        node_id,
         callee,
         argument,
         plans,
@@ -224,7 +218,7 @@ fn resolve_call(
 }
 
 fn resolve_transform(
-    span: std::ops::Range<usize>,
+    node_id: usize,
     parameter: AST,
     body: AST,
     scope: &mut Scope,
@@ -237,10 +231,10 @@ fn resolve_transform(
     let mut instances: Vec<_> = analysis
         .calls
         .iter()
-        .filter(|plan| plan.owner.as_ref() == Some(&span))
-        .filter_map(|plan| plan.instance.clone())
+        .filter(|plan| plan.owner == Some(node_id))
+        .filter_map(|plan| plan.instance)
         .collect();
-    instances.sort_by_key(|instance| (instance.start, instance.end));
+    instances.sort_unstable();
     instances.dedup();
     let mut captures = local.captures;
     for capture in &mut captures {
@@ -249,11 +243,9 @@ fn resolve_transform(
     scope
         .function_templates
         .extend(local.function_templates.into_iter());
-    scope
-        .function_templates
-        .insert(span_key(&span), captures.len());
+    scope.function_templates.insert(node_id, captures.len());
     Ok(LoweredAST::Transform {
-        span,
+        node_id,
         instances,
         parameter,
         body,

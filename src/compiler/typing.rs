@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-};
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     compiler::builtin_operation,
@@ -27,9 +24,9 @@ struct CallConstraint {
     callee: Type,
     argument: Type,
     result: Type,
-    span: Range<usize>,
-    owner: Option<Range<usize>>,
-    instance: Option<Range<usize>>,
+    node_id: usize,
+    owner: Option<usize>,
+    instance: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -41,9 +38,9 @@ pub(super) enum CallStrategy {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CallPlan {
-    pub span: Range<usize>,
-    pub owner: Option<Range<usize>>,
-    pub instance: Option<Range<usize>>,
+    pub node_id: usize,
+    pub owner: Option<usize>,
+    pub instance: Option<usize>,
     pub strategy: CallStrategy,
 }
 
@@ -66,7 +63,7 @@ struct Inferencer {
     environment: HashMap<String, Scheme>,
     calls: Vec<CallConstraint>,
     call_plans: Vec<CallPlan>,
-    current_lambda: Option<Range<usize>>,
+    current_lambda: Option<usize>,
 }
 
 impl Inferencer {
@@ -173,7 +170,7 @@ impl Inferencer {
         variables
     }
 
-    fn instantiate(&mut self, scheme: &Scheme, use_span: &Range<usize>) -> Type {
+    fn instantiate(&mut self, scheme: &Scheme, use_node_id: usize) -> Type {
         let replacements = scheme
             .quantified
             .iter()
@@ -184,9 +181,9 @@ impl Inferencer {
                 callee: replace_variables(&call.callee, &replacements),
                 argument: replace_variables(&call.argument, &replacements),
                 result: replace_variables(&call.result, &replacements),
-                span: call.span.clone(),
+                node_id: call.node_id,
                 owner: call.owner.clone(),
-                instance: Some(use_span.clone()),
+                instance: Some(use_node_id),
             });
         }
         replace_variables(&scheme.ty, &replacements)
@@ -200,7 +197,7 @@ impl Inferencer {
                 callee: self.resolve(&call.callee),
                 argument: self.resolve(&call.argument),
                 result: self.resolve(&call.result),
-                span: call.span.clone(),
+                node_id: call.node_id,
                 owner: call.owner.clone(),
                 instance: None,
             })
@@ -229,7 +226,7 @@ impl Inferencer {
             ASTKind::Const(Const::Str(_)) => Ok(Type::String),
             ASTKind::Const(Const::Name(name)) => {
                 if let Some(scheme) = self.environment.get(name).cloned() {
-                    return Ok(self.instantiate(&scheme, &ast.span));
+                    return Ok(self.instantiate(&scheme, ast.node_id));
                 }
                 if builtin_operation(name).is_some() {
                     return Ok(self.builtin_type(name));
@@ -285,7 +282,7 @@ impl Inferencer {
             callee,
             argument,
             result: result.clone(),
-            span: ast.span.clone(),
+            node_id: ast.node_id,
             owner: self.current_lambda.clone(),
             instance: None,
         });
@@ -295,7 +292,7 @@ impl Inferencer {
     fn infer_lambda(&mut self, ast: &AST, argument: &AST) -> Result<Type, CompileError> {
         let [pattern, body] = pattern_and_value(argument)?;
         let outer = self.environment.clone();
-        let previous_lambda = self.current_lambda.replace(ast.span.clone());
+        let previous_lambda = self.current_lambda.replace(ast.node_id);
         let parameter_type = self.pattern_type(&pattern)?;
         self.bind_pattern(&pattern, &parameter_type)?;
         let result = self.infer(&body)?;
@@ -422,7 +419,7 @@ impl Inferencer {
                     CallResult::Solved(strategy) => {
                         changed = true;
                         self.call_plans.push(CallPlan {
-                            span: call.span,
+                            node_id: call.node_id,
                             owner: call.owner,
                             instance: call.instance,
                             strategy,

@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::{
-    error::{ParserError, Spanned},
+    error::ParserError,
     lexer::{Const, Token, TokenKind},
 };
 
@@ -20,7 +20,12 @@ pub enum ASTKind {
     },
 }
 
-pub type AST = Spanned<ASTKind>;
+#[derive(Debug, PartialEq, Clone)]
+pub struct AST {
+    pub value: ASTKind,
+    pub span: Range<usize>,
+    pub node_id: usize,
+}
 
 #[derive(Clone, Copy)]
 struct Sugar {
@@ -96,6 +101,7 @@ pub fn parse(code: Vec<Token>) -> Result<AST, ParserError> {
     Parser {
         tokens: code,
         position: 0,
+        next_node_id: 0,
     }
     .parse_sequence(None)
 }
@@ -103,6 +109,7 @@ pub fn parse(code: Vec<Token>) -> Result<AST, ParserError> {
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    next_node_id: usize,
 }
 
 impl Parser {
@@ -114,11 +121,21 @@ impl Parser {
         self.tokens.get(self.position + 1)
     }
 
+    fn node(&mut self, value: ASTKind, span: Range<usize>) -> AST {
+        let node_id = self.next_node_id;
+        self.next_node_id += 1;
+        AST {
+            value,
+            span,
+            node_id,
+        }
+    }
+
     fn parse_sequence(&mut self, open: Option<Range<usize>>) -> Result<AST, ParserError> {
-        let mut node = self.parse_tuple()?.unwrap_or(AST {
-            value: ASTKind::Tuple(Vec::new()),
-            span: 0..0,
-        });
+        let mut node = match self.parse_tuple()? {
+            Some(node) => node,
+            None => self.node(ASTKind::Tuple(Vec::new()), 0..0),
+        };
 
         let close = self.peek();
         debug_assert!(close.is_none_or(|token| token.value == TokenKind::Close));
@@ -158,10 +175,7 @@ impl Parser {
             return Ok(current);
         };
         items.extend(current);
-        Ok(Some(AST {
-            value: ASTKind::Tuple(items),
-            span,
-        }))
+        Ok(Some(self.node(ASTKind::Tuple(items), span)))
     }
 
     fn consume_pipes(&mut self) -> usize {
@@ -197,14 +211,14 @@ impl Parser {
             return Err(ParserError::ExtraUnionMember(token.span.clone()));
         }
 
-        Ok(Some(AST {
-            value: ASTKind::Union {
+        Ok(Some(self.node(
+            ASTKind::Union {
                 value: Box::new(value),
                 index,
                 len: index + 1 + trailing,
             },
-            span: self.tokens[start].span.start..self.tokens[self.position - 1].span.end,
-        }))
+            self.tokens[start].span.start..self.tokens[self.position - 1].span.end,
+        )))
     }
 
     fn parse_expr(&mut self, min_precedence: usize) -> Result<AST, ParserError> {
@@ -224,28 +238,25 @@ impl Parser {
                 let right = self.parse_expr(right_precedence)?;
                 let span = left.span.start..right.span.end;
                 left = {
-                    let right = AST {
-                        value: ASTKind::Tuple(vec![left, right]),
-                        span: span.clone(),
-                    };
-                    AST {
-                        value: ASTKind::Call {
+                    let right = self.node(ASTKind::Tuple(vec![left, right]), span.clone());
+                    self.node(
+                        ASTKind::Call {
                             left: Box::new(operator),
                             right: Box::new(right),
                         },
                         span,
-                    }
+                    )
                 };
             } else if self.peek().is_some_and(is_atom) {
                 let right = self.parse_atom()?;
                 let span = left.span.start..right.span.end;
-                left = AST {
-                    value: ASTKind::Call {
+                left = self.node(
+                    ASTKind::Call {
                         left: Box::new(left),
                         right: Box::new(right),
                     },
                     span,
-                };
+                );
             } else {
                 break;
             }
@@ -274,10 +285,7 @@ impl Parser {
         let token = self.peek().expect("atom at current position");
         match &token.value {
             TokenKind::Const(value) => {
-                let atom = AST {
-                    value: ASTKind::Const(value.clone()),
-                    span: token.span.clone(),
-                };
+                let atom = self.node(ASTKind::Const(value.clone()), token.span.clone());
                 self.position += 1;
                 Ok(atom)
             }
@@ -388,6 +396,8 @@ mod tests {
         };
         assert_eq!(left.span, 3..4);
         assert_eq!(right.span, 1..10);
+        assert_ne!(ast.node_id, right.node_id);
+        assert_eq!(ast.span, right.span);
         let ASTKind::Tuple(args) = right.value else {
             panic!("expected a tuple of operands");
         };

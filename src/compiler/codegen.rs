@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ops::Range;
 
 use crate::compiler::{
     ByteCode, Capture, Code, Function, Literal, NEXT_ADDRESS, Reg, RegisterAllocator, SAVED_BASE,
@@ -8,20 +7,14 @@ use crate::compiler::{
     typing::{CallPlan, CallStrategy},
 };
 
-type SpanKey = (usize, usize);
-
-fn span_key(span: &Range<usize>) -> SpanKey {
-    (span.start, span.end)
-}
-
 pub(super) struct Compiler {
     byte_code: ByteCode,
     ra: RegisterAllocator,
     builtins: HashMap<String, Function>,
     dispatch_adapters: HashMap<CallStrategy, Function>,
-    specialized_functions: HashMap<(SpanKey, SpanKey), Function>,
-    specialized_capture_counts: HashMap<SpanKey, usize>,
-    active_specialization: Option<(SpanKey, SpanKey)>,
+    specialized_functions: HashMap<(usize, usize), Function>,
+    specialized_capture_counts: HashMap<usize, usize>,
+    active_specialization: Option<(usize, usize)>,
 }
 
 impl Compiler {
@@ -253,17 +246,18 @@ impl Compiler {
 
     fn call_strategy_for(
         plans: &[CallPlan],
-        call_span: &Range<usize>,
-        active: Option<(SpanKey, SpanKey)>,
+        call_node_id: usize,
+        active: Option<(usize, usize)>,
     ) -> CallStrategy {
         plans
             .iter()
             .find(|plan| {
-                if let Some((_owner, instance)) = active {
-                    plan.span == *call_span
-                        && plan.instance.as_ref().map(span_key) == Some(instance)
+                if let Some((owner, instance)) = active {
+                    plan.node_id == call_node_id
+                        && plan.owner == Some(owner)
+                        && plan.instance == Some(instance)
                 } else {
-                    plan.span == *call_span && plan.owner.is_none() && plan.instance.is_none()
+                    plan.node_id == call_node_id && plan.owner.is_none() && plan.instance.is_none()
                 }
             })
             .map_or(CallStrategy::Function, |plan| plan.strategy.clone())
@@ -271,8 +265,8 @@ impl Compiler {
 
     fn compile_transform_body(
         &mut self,
-        span: &Range<usize>,
-        instance: Option<&Range<usize>>,
+        node_id: usize,
+        instance: Option<usize>,
         parameter: Pattern,
         body: LoweredAST,
         captures: &[Capture],
@@ -286,7 +280,7 @@ impl Compiler {
         self.bind(parameter, function);
 
         let previous = self.active_specialization;
-        self.active_specialization = instance.map(|instance| (span_key(span), span_key(instance)));
+        self.active_specialization = instance.map(|instance| (node_id, instance));
         self.compile_ast(body, function);
         self.active_specialization = previous;
         self.emit(function, Code::Deref);
@@ -301,10 +295,10 @@ impl Compiler {
         let Some(specialization) = specialization else {
             return false;
         };
-        let Some(&variant) = self.specialized_functions.get(&(
-            span_key(&specialization.owner),
-            span_key(&specialization.instance),
-        )) else {
+        let Some(&variant) = self
+            .specialized_functions
+            .get(&(specialization.owner, specialization.instance))
+        else {
             return false;
         };
 
@@ -314,7 +308,7 @@ impl Compiler {
         self.emit(function, Code::Push(Literal::Function(variant)));
         let captures = *self
             .specialized_capture_counts
-            .get(&span_key(&specialization.owner))
+            .get(&specialization.owner)
             .unwrap_or(&0);
         for offset in 1..=captures {
             self.load_field(function, original, offset);
@@ -343,14 +337,14 @@ impl Compiler {
     fn compile_ast(&mut self, ast: LoweredAST, function: Function) {
         match ast {
             LoweredAST::Call {
-                span,
+                node_id,
                 callee,
                 argument,
                 plans,
             } => {
                 self.compile_ast(*argument, function);
                 self.compile_ast((*callee).clone(), function);
-                let strategy = Self::call_strategy_for(&plans, &span, self.active_specialization);
+                let strategy = Self::call_strategy_for(&plans, node_id, self.active_specialization);
                 match strategy {
                     CallStrategy::Function => {
                         self.emit(function, Code::Deref);
@@ -373,16 +367,16 @@ impl Compiler {
                 self.allocate(function, 1);
             }
             LoweredAST::Transform {
-                span,
+                node_id,
                 instances,
                 parameter,
                 body,
                 captures,
             } => {
                 self.specialized_capture_counts
-                    .insert(span_key(&span), captures.len());
+                    .insert(node_id, captures.len());
                 let base = self.compile_transform_body(
-                    &span,
+                    node_id,
                     None,
                     parameter.clone(),
                     (*body).clone(),
@@ -390,14 +384,14 @@ impl Compiler {
                 );
                 for instance in &instances {
                     let variant = self.compile_transform_body(
-                        &span,
-                        Some(instance),
+                        node_id,
+                        Some(*instance),
                         parameter.clone(),
                         (*body).clone(),
                         &captures,
                     );
                     self.specialized_functions
-                        .insert((span_key(&span), span_key(instance)), variant);
+                        .insert((node_id, *instance), variant);
                 }
                 self.emit_func(function, base, &captures);
             }
