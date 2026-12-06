@@ -16,17 +16,70 @@ enum Type {
     Unit,
     Tuple(Vec<Type>),
     Union(Vec<Type>),
-    Function(Box<Type>, Box<Type>),
+    Function(Box<FunctionType>),
 }
 
-#[derive(Clone, Debug)]
-struct CallConstraint {
-    callee: Type,
-    argument: Type,
-    result: Type,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FunctionType {
+    input: Type,
+    output: Type,
+    constraints: Vec<Constraint>,
+    instance: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Constraint {
+    Equal([Type; 2]),
+    Apply { site: CallSite, types: [Type; 3] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallSite {
     node_id: usize,
     owner: Option<usize>,
     instance: Option<usize>,
+}
+
+impl Type {
+    fn function(input: Type, output: Type, constraints: Vec<Constraint>) -> Self {
+        Self::Function(Box::new(FunctionType {
+            input,
+            output,
+            constraints,
+            instance: None,
+        }))
+    }
+
+    fn rewrite(&mut self, visit: &mut impl FnMut(&mut Type)) {
+        match self {
+            Self::Tuple(items) | Self::Union(items) => {
+                for item in items {
+                    item.rewrite(visit);
+                }
+            }
+            Self::Function(function) => {
+                function.input.rewrite(visit);
+                function.output.rewrite(visit);
+                for constraint in &mut function.constraints {
+                    constraint.rewrite(visit);
+                }
+            }
+            _ => {}
+        }
+        visit(self);
+    }
+}
+
+impl Constraint {
+    fn rewrite(&mut self, visit: &mut impl FnMut(&mut Type)) {
+        let types: &mut [Type] = match self {
+            Self::Equal(types) => types,
+            Self::Apply { types, .. } => types,
+        };
+        for ty in types {
+            ty.rewrite(visit);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,61 +109,84 @@ pub(super) enum BindingPattern {
     Tuple(Vec<Self>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Scheme {
-    quantified: HashSet<usize>,
     ty: Type,
-    calls: Vec<CallConstraint>,
+    quantified: HashSet<usize>,
+}
+
+impl Scheme {
+    fn plain(ty: Type) -> Self {
+        Self {
+            ty,
+            quantified: HashSet::new(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Inferencer {
-    next_var: usize,
+    // A variable keeps the age of the oldest variable or capture it is part of.
+    ages: Vec<usize>,
     substitution: HashMap<usize, Type>,
     environment: HashMap<String, Scheme>,
-    calls: Vec<CallConstraint>,
-    call_plans: Vec<CallPlan>,
-    patterns: HashMap<usize, BindingPattern>,
-    current_lambda: Option<usize>,
+    constraints: Vec<Constraint>,
+    analysis: TypeAnalysis,
+    owner: Option<usize>,
 }
 
 impl Inferencer {
     fn fresh(&mut self) -> Type {
-        let variable = self.next_var;
-        self.next_var += 1;
-        Type::Var(variable)
+        let id = self.ages.len();
+        self.ages.push(id);
+        Type::Var(id)
     }
 
-    fn resolve(&self, ty: &Type) -> Type {
-        match ty {
-            Type::Var(variable) => match self.substitution.get(variable) {
-                Some(ty) => self.resolve(ty),
-                None => ty.clone(),
-            },
-            Type::Tuple(items) => {
-                Type::Tuple(items.iter().map(|item| self.resolve(item)).collect())
-            }
-            Type::Union(items) => {
-                Type::Union(items.iter().map(|item| self.resolve(item)).collect())
-            }
-            Type::Function(argument, result) => Type::Function(
-                Box::new(self.resolve(argument)),
-                Box::new(self.resolve(result)),
-            ),
-            ty => ty.clone(),
+    fn resolve<'a>(&'a self, mut ty: &'a Type) -> &'a Type {
+        while let Type::Var(id) = ty {
+            let Some(value) = self.substitution.get(id) else {
+                break;
+            };
+            ty = value;
+        }
+        ty
+    }
+
+    fn expand(&self, ty: &mut Type) {
+        if let Type::Var(id) = ty
+            && let Some(value) = self.substitution.get(id)
+        {
+            *ty = value.clone();
+            ty.rewrite(&mut |ty| self.expand(ty));
         }
     }
 
     fn unify(&mut self, left: &Type, right: &Type) -> Result<(), CompileError> {
-        let left = self.resolve(left);
-        let right = self.resolve(right);
-        match (left, right) {
-            (Type::Var(a), Type::Var(b)) if a == b => Ok(()),
-            (Type::Var(variable), ty) | (ty, Type::Var(variable)) => {
-                if self.occurs(variable, &ty) {
+        match (self.resolve(left).clone(), self.resolve(right).clone()) {
+            (left, right) if left == right => Ok(()),
+            (Type::Var(id), Type::Var(other)) => {
+                let (older, newer) = if self.ages[id] <= self.ages[other] {
+                    (id, other)
+                } else {
+                    (other, id)
+                };
+                self.substitution.insert(newer, Type::Var(older));
+                Ok(())
+            }
+            (Type::Var(id), mut ty) | (mut ty, Type::Var(id)) => {
+                ty.rewrite(&mut |ty| self.expand(ty));
+                let mut occurs = false;
+                let age = self.ages[id];
+                ty.rewrite(&mut |ty| {
+                    if let Type::Var(other) = ty {
+                        occurs |= id == *other;
+                        self.ages[*other] = self.ages[*other].min(age);
+                    }
+                });
+                if occurs {
                     return Err(type_error("infinite type"));
                 }
-                self.substitution.insert(variable, ty);
+                self.substitution.insert(id, ty);
                 Ok(())
             }
             (Type::Tuple(left), Type::Tuple(right)) | (Type::Union(left), Type::Union(right)) => {
@@ -122,109 +198,108 @@ impl Inferencer {
                 }
                 Ok(())
             }
-            (Type::Function(left_arg, left_result), Type::Function(right_arg, right_result)) => {
-                self.unify(&left_arg, &right_arg)?;
-                self.unify(&left_result, &right_result)
+            (Type::Function(left), Type::Function(right)) => {
+                self.unify(&left.input, &right.input)?;
+                self.unify(&left.output, &right.output)
             }
-            (left, right) if left == right => Ok(()),
             (left, right) => Err(type_error(format!("cannot unify {left:?} with {right:?}"))),
         }
     }
 
-    fn occurs(&self, variable: usize, ty: &Type) -> bool {
-        match self.resolve(ty) {
-            Type::Var(found) => found == variable,
-            Type::Tuple(items) | Type::Union(items) => {
-                items.iter().any(|item| self.occurs(variable, item))
-            }
-            Type::Function(argument, result) => {
-                self.occurs(variable, &argument) || self.occurs(variable, &result)
-            }
-            _ => false,
-        }
-    }
-
-    fn free_variables(&self, ty: &Type, variables: &mut HashSet<usize>) {
-        match self.resolve(ty) {
-            Type::Var(variable) => {
-                variables.insert(variable);
-            }
-            Type::Tuple(items) | Type::Union(items) => {
-                for item in &items {
-                    self.free_variables(item, variables);
+    fn solve(&mut self, start: usize) -> Result<Vec<Constraint>, CompileError> {
+        let mut pending = self.constraints.split_off(start);
+        loop {
+            let mut deferred = Vec::new();
+            let count = pending.len();
+            for constraint in pending {
+                match &constraint {
+                    Constraint::Equal([left, right]) => self.unify(left, right)?,
+                    Constraint::Apply {
+                        site,
+                        types: [callee, argument, result],
+                    } => {
+                        if matches!(
+                            (self.resolve(callee), self.resolve(argument)),
+                            (Type::Var(_), _) | (Type::Tuple(_) | Type::Union(_), Type::Var(_))
+                        ) {
+                            deferred.push(constraint);
+                            continue;
+                        }
+                        let (output, strategy) = self.apply(callee, argument, site.instance)?;
+                        self.unify(result, &output)?;
+                        self.analysis.calls.push(CallPlan {
+                            node_id: site.node_id,
+                            owner: site.owner,
+                            instance: site.instance,
+                            strategy,
+                        });
+                    }
                 }
             }
-            Type::Function(argument, result) => {
-                self.free_variables(&argument, variables);
-                self.free_variables(&result, variables);
+            if deferred.len() == count {
+                return Ok(deferred);
             }
-            _ => {}
+            deferred.extend(self.constraints.drain(start..));
+            pending = deferred;
         }
     }
 
-    fn environment_variables(&self) -> HashSet<usize> {
-        let mut variables = HashSet::new();
-        for scheme in self.environment.values() {
-            self.free_variables(&scheme.ty, &mut variables);
-            for call in &scheme.calls {
-                self.free_variables(&call.callee, &mut variables);
-                self.free_variables(&call.argument, &mut variables);
-                self.free_variables(&call.result, &mut variables);
+    fn apply(
+        &mut self,
+        callee: &Type,
+        argument: &Type,
+        instance: Option<usize>,
+    ) -> Result<(Type, CallStrategy), CompileError> {
+        let callee = self.resolve(callee).clone();
+        let argument = self.resolve(argument).clone();
+        let (functions, arguments, union_callee) = match (callee, argument) {
+            (Type::Function(function), argument) => {
+                self.unify(&function.input, &argument)?;
+                for mut constraint in function.constraints {
+                    if let Constraint::Apply { site, .. } = &mut constraint {
+                        site.instance = site.instance.or(function.instance).or(instance);
+                    }
+                    self.constraints.push(constraint);
+                }
+                return Ok((function.output, CallStrategy::Function));
             }
-            for variable in &scheme.quantified {
-                variables.remove(variable);
+            (Type::Var(id), argument) => {
+                // An unspecified branch still needs a result type for the output union.
+                let output = self.fresh();
+                self.unify(
+                    &Type::Var(id),
+                    &Type::function(argument, output.clone(), Vec::new()),
+                )?;
+                return Ok((output, CallStrategy::Function));
             }
+            (Type::Union(functions), Type::Tuple(arguments)) => (functions, arguments, true),
+            (Type::Tuple(functions), Type::Union(arguments)) => (functions, arguments, false),
+            (callee, argument) => {
+                return Err(type_error(format!(
+                    "value {callee:?} cannot be called with {argument:?}"
+                )));
+            }
+        };
+        if functions.len() != arguments.len() {
+            return Err(type_error(format!(
+                "call dispatch requires equal lengths, got {} and {}",
+                functions.len(),
+                arguments.len()
+            )));
         }
-        variables
-    }
-
-    fn instantiate(&mut self, scheme: &Scheme, use_node_id: usize) -> Type {
-        let replacements = scheme
-            .quantified
-            .iter()
-            .map(|&variable| (variable, self.fresh()))
-            .collect::<HashMap<_, _>>();
-        for call in &scheme.calls {
-            self.calls.push(CallConstraint {
-                callee: replace_variables(&call.callee, &replacements),
-                argument: replace_variables(&call.argument, &replacements),
-                result: replace_variables(&call.result, &replacements),
-                node_id: call.node_id,
-                owner: call.owner.clone(),
-                instance: Some(use_node_id),
-            });
+        let mut outputs = Vec::new();
+        let mut strategies = Vec::new();
+        for (callee, argument) in functions.iter().zip(&arguments) {
+            let (output, strategy) = self.apply(callee, argument, instance)?;
+            outputs.push(output);
+            strategies.push(strategy);
         }
-        replace_variables(&scheme.ty, &replacements)
-    }
-
-    fn generalize(&self, ty: Type, calls: Vec<CallConstraint>) -> Scheme {
-        let ty = self.resolve(&ty);
-        let calls = calls
-            .iter()
-            .map(|call| CallConstraint {
-                callee: self.resolve(&call.callee),
-                argument: self.resolve(&call.argument),
-                result: self.resolve(&call.result),
-                node_id: call.node_id,
-                owner: call.owner.clone(),
-                instance: None,
-            })
-            .collect::<Vec<_>>();
-        let mut quantified = HashSet::new();
-        self.free_variables(&ty, &mut quantified);
-        for call in &calls {
-            self.free_variables(&call.callee, &mut quantified);
-            self.free_variables(&call.argument, &mut quantified);
-            self.free_variables(&call.result, &mut quantified);
-        }
-        for variable in self.environment_variables() {
-            quantified.remove(&variable);
-        }
-        Scheme {
-            quantified,
-            ty,
-            calls,
-        }
+        let strategy = if union_callee {
+            CallStrategy::UnionTuple(strategies)
+        } else {
+            CallStrategy::TupleUnion(strategies)
+        };
+        Ok((Type::Union(outputs), strategy))
     }
 
     fn infer(&mut self, ast: &AST) -> Result<Type, CompileError> {
@@ -232,15 +307,7 @@ impl Inferencer {
             ASTKind::Const(Const::Int(_)) => Ok(Type::Int),
             ASTKind::Const(Const::Float(_)) => Ok(Type::Float),
             ASTKind::Const(Const::Str(_)) => Ok(Type::String),
-            ASTKind::Const(Const::Name(name)) => {
-                if let Some(scheme) = self.environment.get(name).cloned() {
-                    return Ok(self.instantiate(&scheme, ast.node_id));
-                }
-                if builtin_operation(name).is_some() {
-                    return Ok(self.builtin_type(name));
-                }
-                Err(CompileError::NameNotBound(name.clone()))
-            }
+            ASTKind::Const(Const::Name(name)) => self.lookup(name, ast.node_id),
             ASTKind::Tuple(items) => Ok(Type::Tuple(
                 items
                     .iter()
@@ -248,266 +315,151 @@ impl Inferencer {
                     .collect::<Result<_, _>>()?,
             )),
             ASTKind::Union { value, index, len } => {
-                let value = self.infer(value)?;
                 let mut variants = (0..*len).map(|_| self.fresh()).collect::<Vec<_>>();
-                variants[*index] = value;
+                variants[*index] = self.infer(value)?;
                 Ok(Type::Union(variants))
             }
-            ASTKind::Call { left, right } => self.infer_call(ast, left, right),
-        }
-    }
-
-    fn builtin_type(&mut self, name: &str) -> Type {
-        match name {
-            "print" => Type::Function(Box::new(self.fresh()), Box::new(Type::Unit)),
-            "+" | "-" | "*" | "/" => Type::Function(
-                Box::new(Type::Tuple(vec![Type::Int, Type::Int])),
-                Box::new(Type::Int),
-            ),
-            _ => unreachable!("builtin_operation and builtin_type must stay in sync"),
-        }
-    }
-
-    fn infer_call(
-        &mut self,
-        ast: &AST,
-        callee: &AST,
-        argument: &AST,
-    ) -> Result<Type, CompileError> {
-        if let ASTKind::Const(Const::Name(name)) = &callee.value {
-            match name.as_str() {
-                "->" => return self.infer_lambda(ast, argument),
-                "=" => return self.infer_binding(argument),
-                "$" => return Err(CompileError::PatternError),
-                _ => {}
+            ASTKind::Call { left, right } => {
+                if let ASTKind::Const(Const::Name(name)) = &left.value {
+                    match name.as_str() {
+                        "->" | "=" => {
+                            let [pattern, body] = pattern_and_value(right)?;
+                            return self.infer_scope(ast.node_id, name == "->", pattern, body);
+                        }
+                        "$" => return Err(CompileError::PatternError),
+                        _ => {}
+                    }
+                }
+                let callee = self.infer(left)?;
+                let argument = self.infer(right)?;
+                let result = self.fresh();
+                self.constraints.push(Constraint::Apply {
+                    site: CallSite {
+                        node_id: ast.node_id,
+                        owner: self.owner,
+                        instance: None,
+                    },
+                    types: [callee, argument, result.clone()],
+                });
+                Ok(result)
             }
         }
-
-        let callee = self.infer(callee)?;
-        let argument = self.infer(argument)?;
-        let result = self.fresh();
-        self.calls.push(CallConstraint {
-            callee,
-            argument,
-            result: result.clone(),
-            node_id: ast.node_id,
-            owner: self.current_lambda.clone(),
-            instance: None,
-        });
-        Ok(result)
     }
 
-    fn infer_lambda(&mut self, ast: &AST, argument: &AST) -> Result<Type, CompileError> {
-        let [pattern, body] = pattern_and_value(argument)?;
+    fn lookup(&mut self, name: &str, node_id: usize) -> Result<Type, CompileError> {
+        if let Some(Scheme { mut ty, quantified }) = self.environment.get(name).cloned() {
+            let mut replacements = HashMap::new();
+            ty.rewrite(&mut |ty| match ty {
+                Type::Var(id) if quantified.contains(id) => {
+                    *ty = replacements
+                        .entry(*id)
+                        .or_insert_with(|| self.fresh())
+                        .clone();
+                }
+                Type::Function(function) => function.instance = Some(node_id),
+                _ => {}
+            });
+            return Ok(ty);
+        }
+        let (input, output) = match builtin_operation(name) {
+            Some(crate::compiler::Code::Print) => (self.fresh(), Type::Unit),
+            Some(_) => (Type::Tuple(vec![Type::Int, Type::Int]), Type::Int),
+            None => return Err(CompileError::NameNotBound(name.to_owned())),
+        };
+        Ok(Type::function(input, output, Vec::new()))
+    }
+
+    fn infer_scope(
+        &mut self,
+        node_id: usize,
+        lambda: bool,
+        pattern: &AST,
+        body: &AST,
+    ) -> Result<Type, CompileError> {
+        let binding = parse_pattern(pattern)?;
+        self.analysis
+            .patterns
+            .insert(pattern.node_id, binding.clone());
         let outer = self.environment.clone();
-        let previous_lambda = self.current_lambda.replace(ast.node_id);
-        let pattern = self.resolve_pattern(&pattern)?;
-        let parameter_type = self.bind_new_pattern(&pattern);
-        let result = self.infer(&body)?;
-        self.environment = outer;
-        self.current_lambda = previous_lambda;
-        Ok(Type::Function(Box::new(parameter_type), Box::new(result)))
-    }
+        let first_local = self.ages.len();
+        let start = self.constraints.len();
 
-    fn infer_binding(&mut self, argument: &AST) -> Result<Type, CompileError> {
-        let [pattern, value] = pattern_and_value(argument)?;
-        let pattern = self.resolve_pattern(pattern)?;
-        let name = match &pattern {
-            BindingPattern::Name(name) => Some(name.clone()),
+        if lambda {
+            let owner = self.owner.replace(node_id);
+            let input = self.bind_pattern(&binding);
+            let output = self.infer(body)?;
+            let constraints = self.solve(start)?;
+            self.owner = owner;
+            self.environment = outer;
+            return Ok(Type::function(input, output, constraints));
+        }
+
+        let input = match &binding {
+            BindingPattern::Name(_) => Some(self.bind_pattern(&binding)),
             BindingPattern::Tuple(_) => None,
         };
-        let outer = self.environment.clone();
-        if let Some(name) = &name {
-            let placeholder = self.fresh();
-            self.environment.insert(
-                name.clone(),
-                Scheme {
-                    quantified: HashSet::new(),
-                    ty: placeholder,
-                    calls: Vec::new(),
-                },
-            );
-        }
-        let start = self.calls.len();
-        let ty = self.infer(&value)?;
-        let pending = self.calls.split_off(start);
+        let value = self.infer(body)?;
         self.environment = outer;
-        if let Some(name) = name {
-            self.environment.insert(name, self.generalize(ty, pending));
+        let input = input.unwrap_or_else(|| self.bind_pattern(&binding));
+
+        if let BindingPattern::Name(name) = binding {
+            let mut signature = value.clone();
+            // Recursive references share the signature without re-enqueuing their own body.
+            signature.rewrite(&mut |ty| self.expand(ty));
+            signature.rewrite(&mut |ty| {
+                if let Type::Function(function) = ty {
+                    function.constraints.clear();
+                }
+            });
+            self.constraints.push(Constraint::Equal([input, signature]));
+            let mut residual = self.solve(start)?;
+            let scheme = self.generalize(value, first_local, &mut residual);
+            self.environment.insert(name, scheme);
+            self.constraints.extend(residual);
         } else {
-            let bindings = self.pattern_binding_types(&pattern, &ty)?;
-            self.calls.extend(pending);
-            for (name, ty) in bindings {
-                self.environment.insert(
-                    name,
-                    Scheme {
-                        quantified: HashSet::new(),
-                        ty,
-                        calls: Vec::new(),
-                    },
-                );
-            }
+            self.constraints.push(Constraint::Equal([input, value]));
         }
         Ok(Type::Unit)
     }
 
-    fn resolve_pattern(&mut self, pattern: &AST) -> Result<BindingPattern, CompileError> {
-        let resolved = parse_pattern(pattern)?;
-        self.patterns.insert(pattern.node_id, resolved.clone());
-        Ok(resolved)
-    }
-
-    fn pattern_binding_types(
-        &self,
-        pattern: &BindingPattern,
-        ty: &Type,
-    ) -> Result<Vec<(String, Type)>, CompileError> {
-        match pattern {
-            BindingPattern::Name(name) => Ok(vec![(name.clone(), self.resolve(ty))]),
-            BindingPattern::Tuple(patterns) => {
-                let Type::Tuple(types) = self.resolve(ty) else {
-                    return Err(type_error("tuple pattern requires a tuple value"));
-                };
-                if patterns.len() != types.len() {
-                    return Err(type_error("tuple pattern length does not match value"));
+    fn generalize(&self, mut ty: Type, first_local: usize, residual: &mut [Constraint]) -> Scheme {
+        // An eager RHS is evaluated once. Residual constraints share its variables
+        // with the surrounding scope.
+        let mut shared = HashSet::new();
+        for constraint in residual {
+            constraint.rewrite(&mut |ty| self.expand(ty));
+            constraint.rewrite(&mut |ty| {
+                if let Type::Var(id) = ty {
+                    shared.insert(*id);
                 }
-                patterns
-                    .iter()
-                    .zip(&types)
-                    .try_fold(Vec::new(), |mut bindings, (pattern, ty)| {
-                        bindings.extend(self.pattern_binding_types(pattern, ty)?);
-                        Ok(bindings)
-                    })
-            }
+            });
         }
+        let mut quantified = HashSet::new();
+        ty.rewrite(&mut |ty| self.expand(ty));
+        ty.rewrite(&mut |ty| {
+            if let Type::Var(id) = ty
+                && self.ages[*id] >= first_local
+                && !shared.contains(id)
+            {
+                quantified.insert(*id);
+            }
+        });
+        Scheme { ty, quantified }
     }
 
-    fn bind_new_pattern(&mut self, pattern: &BindingPattern) -> Type {
+    fn bind_pattern(&mut self, pattern: &BindingPattern) -> Type {
         match pattern {
             BindingPattern::Name(name) => {
                 let ty = self.fresh();
-                self.environment.insert(
-                    name.clone(),
-                    Scheme {
-                        quantified: HashSet::new(),
-                        ty: ty.clone(),
-                        calls: Vec::new(),
-                    },
-                );
+                self.environment
+                    .insert(name.clone(), Scheme::plain(ty.clone()));
                 ty
             }
-            BindingPattern::Tuple(items) => Type::Tuple(
-                items
-                    .iter()
-                    .map(|item| self.bind_new_pattern(item))
-                    .collect(),
-            ),
+            BindingPattern::Tuple(items) => {
+                Type::Tuple(items.iter().map(|item| self.bind_pattern(item)).collect())
+            }
         }
     }
-
-    fn solve_calls(&mut self) -> Result<(), CompileError> {
-        let mut pending = std::mem::take(&mut self.calls);
-        loop {
-            let mut unresolved = Vec::new();
-            let mut changed = false;
-            for call in pending {
-                match self.solve_call(&call)? {
-                    CallResult::Solved(strategy) => {
-                        changed = true;
-                        self.call_plans.push(CallPlan {
-                            node_id: call.node_id,
-                            owner: call.owner,
-                            instance: call.instance,
-                            strategy,
-                        });
-                    }
-                    CallResult::Deferred => unresolved.push(call),
-                }
-            }
-            if unresolved.is_empty() {
-                if self.calls.is_empty() {
-                    return Ok(());
-                }
-                pending = std::mem::take(&mut self.calls);
-                continue;
-            }
-            if !changed {
-                return Err(type_error("could not resolve a callable constraint"));
-            }
-            unresolved.append(&mut self.calls);
-            pending = unresolved;
-        }
-    }
-
-    fn solve_call(&mut self, call: &CallConstraint) -> Result<CallResult, CompileError> {
-        let callee = self.resolve(&call.callee);
-        if matches!(callee, Type::Var(_)) {
-            return Ok(CallResult::Deferred);
-        }
-        let argument = self.resolve(&call.argument);
-        let (result, strategy) = self.call_result(&callee, &argument)?;
-        self.unify(&call.result, &result)?;
-        Ok(CallResult::Solved(strategy))
-    }
-
-    fn call_result(
-        &mut self,
-        callee: &Type,
-        argument: &Type,
-    ) -> Result<(Type, CallStrategy), CompileError> {
-        match (self.resolve(callee), self.resolve(argument)) {
-            (Type::Function(expected, result), argument) => {
-                self.unify(&expected, &argument)?;
-                Ok((self.resolve(&result), CallStrategy::Function))
-            }
-            (Type::Var(variable), argument) => {
-                let result = self.fresh();
-                self.unify(
-                    &Type::Var(variable),
-                    &Type::Function(Box::new(argument), Box::new(result.clone())),
-                )?;
-                Ok((result, CallStrategy::Function))
-            }
-            (Type::Union(functions), Type::Tuple(arguments))
-                if functions.len() == arguments.len() =>
-            {
-                let mut results = Vec::with_capacity(functions.len());
-                let mut strategies = Vec::with_capacity(functions.len());
-                for (function, argument) in functions.iter().zip(&arguments) {
-                    let (result, strategy) = self.call_result(function, argument)?;
-                    results.push(result);
-                    strategies.push(strategy);
-                }
-                Ok((Type::Union(results), CallStrategy::UnionTuple(strategies)))
-            }
-            (Type::Tuple(functions), Type::Union(arguments))
-                if functions.len() == arguments.len() =>
-            {
-                let mut results = Vec::with_capacity(functions.len());
-                let mut strategies = Vec::with_capacity(functions.len());
-                for (function, argument) in functions.iter().zip(&arguments) {
-                    let (result, strategy) = self.call_result(function, argument)?;
-                    results.push(result);
-                    strategies.push(strategy);
-                }
-                Ok((Type::Union(results), CallStrategy::TupleUnion(strategies)))
-            }
-            (Type::Union(functions), Type::Tuple(arguments))
-            | (Type::Tuple(functions), Type::Union(arguments)) => Err(type_error(format!(
-                "call dispatch requires equal lengths, got {} and {}",
-                functions.len(),
-                arguments.len()
-            ))),
-            (callee, argument) => Err(type_error(format!(
-                "value {callee:?} cannot be called with {argument:?}"
-            ))),
-        }
-    }
-}
-
-enum CallResult {
-    Solved(CallStrategy),
-    Deferred,
 }
 
 fn type_error(message: impl Into<String>) -> CompileError {
@@ -524,32 +476,6 @@ fn parse_pattern(pattern: &AST) -> Result<BindingPattern, CompileError> {
     }
 }
 
-fn replace_variables(ty: &Type, replacements: &HashMap<usize, Type>) -> Type {
-    match ty {
-        Type::Var(variable) => replacements
-            .get(variable)
-            .cloned()
-            .unwrap_or_else(|| ty.clone()),
-        Type::Tuple(items) => Type::Tuple(
-            items
-                .iter()
-                .map(|item| replace_variables(item, replacements))
-                .collect(),
-        ),
-        Type::Union(items) => Type::Union(
-            items
-                .iter()
-                .map(|item| replace_variables(item, replacements))
-                .collect(),
-        ),
-        Type::Function(argument, result) => Type::Function(
-            Box::new(replace_variables(argument, replacements)),
-            Box::new(replace_variables(result, replacements)),
-        ),
-        ty => ty.clone(),
-    }
-}
-
 fn pattern_and_value(argument: &AST) -> Result<[&AST; 2], CompileError> {
     match &argument.value {
         ASTKind::Tuple(items) if items.len() == 2 => Ok([&items[0], &items[1]]),
@@ -562,16 +488,15 @@ fn pattern_and_value(argument: &AST) -> Result<[&AST; 2], CompileError> {
 pub(super) fn analyze(ast: &AST) -> Result<TypeAnalysis, CompileError> {
     let mut inferencer = Inferencer::default();
     inferencer.infer(ast)?;
-    inferencer.solve_calls()?;
-    Ok(TypeAnalysis {
-        calls: inferencer.call_plans,
-        patterns: inferencer.patterns,
-    })
+    if !inferencer.solve(0)?.is_empty() {
+        return Err(type_error("could not resolve a callable constraint"));
+    }
+    Ok(inferencer.analysis)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::analyze;
+    use super::{CallStrategy, analyze};
     use crate::{lexer::tokenize, parser::parse};
 
     fn check_source(source: &str) -> Result<(), crate::error::CompileError> {
@@ -602,6 +527,28 @@ mod tests {
     fn instantiates_generic_calls_with_both_dispatch_shapes() {
         check_source("apply = (f, x) -> f x, apply((| (n -> n)), (0, 42))").unwrap();
         check_source("apply = (f, x) -> f x, apply(((n -> 0), (n -> n)), (| 42))").unwrap();
+    }
+
+    #[test]
+    fn function_constraints_resolve_per_use_site() {
+        let ast = parse(
+            tokenize(
+                "apply = (f, x) -> f x, apply((| (n -> n)), (0, 42)), apply(((n -> 0), (n -> n)), (| 99))",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let analysis = analyze(&ast).unwrap();
+        assert!(analysis.calls.iter().any(|plan| {
+            plan.owner.is_some()
+                && plan.instance.is_some()
+                && matches!(plan.strategy, CallStrategy::UnionTuple(_))
+        }));
+        assert!(analysis.calls.iter().any(|plan| {
+            plan.owner.is_some()
+                && plan.instance.is_some()
+                && matches!(plan.strategy, CallStrategy::TupleUnion(_))
+        }));
     }
 
     #[test]
@@ -638,6 +585,26 @@ mod tests {
     }
 
     #[test]
+    fn specializes_calls_without_losing_resolved_dispatch() {
+        run_source(
+            "apply = (f, x) -> (((n -> 0), (n -> n)) (| 42), f x), apply((| (n -> n)), (0, 7))",
+        )
+        .unwrap();
+        run_source("((f, x) -> f x)((| (n -> n)), (0, 42))").unwrap();
+    }
+
+    #[test]
+    fn waits_for_the_argument_shape_of_an_aggregate_call() {
+        run_source("apply = x -> ((n -> 0), (n -> n)) x, apply (| 42)").unwrap();
+    }
+
+    #[test]
+    fn checks_eager_bindings_even_when_the_bound_value_is_unused() {
+        let error = check_source("apply = f -> (unused = f 1, 0), apply 2").unwrap_err();
+        assert!(error.to_string().contains("cannot be called"));
+    }
+
+    #[test]
     fn rejects_mismatched_dispatch_lengths() {
         let error = check_source("(| 1) (1, 2, 3)").unwrap_err();
         assert!(error.to_string().contains("equal lengths"));
@@ -650,7 +617,41 @@ mod tests {
     }
 
     #[test]
+    fn checks_resolvable_constraints_in_unused_function_bodies() {
+        let error = check_source("bad = x -> x + \"text\"").unwrap_err();
+        assert!(error.to_string().contains("cannot unify"));
+    }
+
+    #[test]
     fn binds_single_element_tuple_patterns_to_their_element_type() {
         run_source("= ((x,), (42,)), print x").unwrap();
+        run_source("pair = x -> (x, x), (a, b) = pair 3, print(a + b)").unwrap();
+    }
+
+    #[test]
+    fn recursive_binding_is_available_as_a_closure_capture() {
+        run_source("self = x -> self x").unwrap();
+    }
+
+    #[test]
+    fn recursive_capture_shares_its_function_signature() {
+        let error = check_source("self = x -> self \"value\", self 7").unwrap_err();
+        assert!(error.to_string().contains("cannot unify"));
+    }
+
+    #[test]
+    fn returned_closure_generalizes_unrelated_variables() {
+        check_source(
+            "factory = value -> (x -> x), identity = factory 0, identity 42, identity (| 7)",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn returned_closure_keeps_captured_variables_shared() {
+        let error =
+            check_source("factory = value -> (x -> value + x), add = factory 1, add 2, add (| 3)")
+                .unwrap_err();
+        assert!(error.to_string().contains("cannot unify"));
     }
 }

@@ -13,7 +13,6 @@ use crate::{
 #[derive(Clone)]
 pub(super) enum LoweredAST {
     Call {
-        node_id: usize,
         callee: Box<Self>,
         argument: Box<Self>,
         plans: Vec<CallPlan>,
@@ -206,7 +205,6 @@ fn resolve_call(
         .cloned()
         .collect();
     Ok(LoweredAST::Call {
-        node_id,
         callee,
         argument,
         plans,

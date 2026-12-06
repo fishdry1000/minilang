@@ -244,22 +244,14 @@ impl Compiler {
         self.emit(function, Code::Call);
     }
 
-    fn call_strategy_for(
-        plans: &[CallPlan],
-        call_node_id: usize,
-        active: Option<(usize, usize)>,
-    ) -> CallStrategy {
-        plans
-            .iter()
-            .find(|plan| {
-                if let Some((owner, instance)) = active {
-                    plan.node_id == call_node_id
-                        && plan.owner == Some(owner)
-                        && plan.instance == Some(instance)
-                } else {
-                    plan.node_id == call_node_id && plan.owner.is_none() && plan.instance.is_none()
-                }
+    fn call_strategy_for(plans: &[CallPlan], active: Option<(usize, usize)>) -> CallStrategy {
+        active
+            .and_then(|active| {
+                plans
+                    .iter()
+                    .find(|plan| plan.owner.zip(plan.instance) == Some(active))
             })
+            .or_else(|| plans.iter().find(|plan| plan.instance.is_none()))
             .map_or(CallStrategy::Function, |plan| plan.strategy.clone())
     }
 
@@ -337,14 +329,13 @@ impl Compiler {
     fn compile_ast(&mut self, ast: LoweredAST, function: Function) {
         match ast {
             LoweredAST::Call {
-                node_id,
                 callee,
                 argument,
                 plans,
             } => {
                 self.compile_ast(*argument, function);
-                self.compile_ast((*callee).clone(), function);
-                let strategy = Self::call_strategy_for(&plans, node_id, self.active_specialization);
+                self.compile_ast(*callee, function);
+                let strategy = Self::call_strategy_for(&plans, self.active_specialization);
                 match strategy {
                     CallStrategy::Function => {
                         self.emit(function, Code::Deref);
