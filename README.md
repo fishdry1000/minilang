@@ -24,10 +24,10 @@ dot(x, y) // 26
 
 ```mini
 Bool = () | ()
-false: Bool = #0 ()
-true: Bool = #1 ()
+false: Bool = | ()
+true: Bool  = () |
 
-if = (b: Bool) -> t -> () -> f -> (_0 -> t(), _1 -> f()) b
+if = (b: Bool) -> t -> () -> f -> (_ -> t(), _ -> f()) b
 else = ()
 
 result = if true {
@@ -39,12 +39,12 @@ result = if true {
 ```
 
 ```mini
-Option = T -> (() | T)
-or = (a: Option T, b: Option T) -> (_0 -> b, _1 -> a) a
+Option = T -> (T | ())
+or = (a: Option T, b: Option T) -> (_ -> a, _ -> b) a
 
-or(#0 (), #1 42)     // #1 42
+or((| ()), (42 |))     // (42 |)
 
-Some = #1
-None = #0 ()
-or(Some "some", None) // #1 "some"
+Some = s -> (s |)
+None = (| ())
+or(Some "some", None)  // ("some" |)
 ```
