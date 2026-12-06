@@ -7,7 +7,7 @@ use crate::{
     parser::{AST, ASTKind},
 };
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct Spanned<T> {
     pub value: T,
     pub span: Range<usize>,
@@ -46,6 +46,8 @@ pub enum CompileError {
     NameNotBound(String),
     #[error("not callable")]
     NotCallable(AST),
+    #[error("type error: {0}")]
+    TypeError(String),
 }
 
 #[derive(Debug, Error)]

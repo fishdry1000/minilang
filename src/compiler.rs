@@ -1,5 +1,6 @@
 mod codegen;
 mod lowering;
+mod typing;
 use std::fmt;
 
 use crate::{error::CompileError, parser::AST};
@@ -40,7 +41,7 @@ impl fmt::Display for Code {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Literal {
     Int(i64),
     Float(f64),
@@ -58,6 +59,7 @@ impl Literal {
     }
 }
 
+#[derive(Clone)]
 struct Capture {
     source: Reg,
     local: Reg,
@@ -130,7 +132,8 @@ impl RegisterAllocator {
 }
 
 pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
+    let analysis = typing::analyze(&code)?;
     let mut ra = RegisterAllocator::new();
-    let code = lowering::lower(code, &mut ra)?;
+    let code = lowering::lower(code, &analysis, &mut ra)?;
     Ok(codegen::compile(code, ra))
 }

@@ -5,7 +5,7 @@ use crate::{
     lexer::{Const, Token, TokenKind},
 };
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum ASTKind {
     Call {
         left: Box<AST>,
