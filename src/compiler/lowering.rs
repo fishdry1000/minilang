@@ -20,7 +20,9 @@ pub(super) enum LoweredASTKind {
     },
     Literal(Literal),
     Parameter,
-    FakeParameter,
+    FakeParameter {
+        origin: ASTId,
+    },
     Builtin(String),
     Tuple(Vec<ASTId>),
     Union {
@@ -42,7 +44,7 @@ pub(super) struct Capture {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ASTId(pub usize);
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TypeId(usize);
 
 #[derive(Debug, PartialEq, Clone)]
@@ -77,12 +79,11 @@ enum ConstraintKind {
     },
     Call {
         callee: TypeId,
-        args: TypeId,
+        argument: TypeId,
     },
     Arrow {
         from: TypeId,
         to: TypeId,
-        constraints: Vec<Constraint>,
     },
 }
 
@@ -95,6 +96,7 @@ struct Constraint {
 pub(super) struct LoweredASTManager {
     nodes: Vec<LoweredAST>,
     constraints: Vec<Constraint>,
+    const_types: HashMap<TypeTree, TypeId>,
     next_typeid: usize,
     root: ASTId,
 }
@@ -102,12 +104,20 @@ pub(super) struct LoweredASTManager {
 const INT: TypeId = TypeId(0);
 const FLOAT: TypeId = TypeId(1);
 
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+enum TypeTree {
+    Leaf(TypeId),
+    Arrow { from: Box<Self>, to: Box<Self> },
+    Tuple(Vec<Self>),
+}
+
 impl Default for LoweredASTManager {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
             constraints: Vec::new(),
             next_typeid: 17,
+            const_types: HashMap::new(),
             root: ASTId(0),
         }
     }
@@ -123,12 +133,64 @@ impl LoweredASTManager {
     fn new_node(&mut self, kind: LoweredASTKind) -> ASTId {
         let id = ASTId(self.nodes.len());
         let ty = self.new_type();
-        self.nodes.push(LoweredAST { id, kind, ty });
+        self.nodes.push(LoweredAST {
+            id,
+            kind: kind.clone(),
+            ty,
+        });
+        let ck = match &kind {
+            LoweredASTKind::Call { callee, argument } => ConstraintKind::Call {
+                callee: self.get_type(*callee),
+                argument: self.get_type(*argument),
+            },
+            LoweredASTKind::Transform {
+                parameter, body, ..
+            } => ConstraintKind::Arrow {
+                from: self.get_type(*parameter),
+                to: self.get_type(*body),
+            },
+            LoweredASTKind::Literal(literal) => match literal {
+                Literal::Int(_) => ConstraintKind::Eq(INT),
+                Literal::Float(_) => ConstraintKind::Eq(FLOAT),
+                _ => unreachable!("never constructed"),
+            },
+            LoweredASTKind::Parameter => return id,
+            LoweredASTKind::FakeParameter { origin } => ConstraintKind::Eq(self.get_type(*origin)),
+            LoweredASTKind::Builtin(name) => match name.as_str() {
+                "*" | "+" | "-" | "/" => ConstraintKind::Arrow {
+                    from: self.new_const_type(TypeTree::Tuple(vec![
+                        TypeTree::Leaf(INT),
+                        TypeTree::Leaf(INT),
+                    ])),
+                    to: INT,
+                },
+                "print" => ConstraintKind::Arrow {
+                    from: self.new_type(),
+                    to: self.new_const_type(TypeTree::Tuple(Vec::new())),
+                },
+                _ => unreachable!(),
+            },
+            LoweredASTKind::Tuple(items) => {
+                ConstraintKind::Tuple(items.iter().map(|i| self.get_type(*i)).collect())
+            }
+            LoweredASTKind::Union { value, index, len } => ConstraintKind::Union {
+                payload: self.get_type(*value),
+                index: *index,
+                len: *len,
+            },
+            LoweredASTKind::Bind { pattern, value } => {
+                self.constraints.push(Constraint {
+                    object: self.get_type(*pattern),
+                    kind: ConstraintKind::Eq(self.get_type(*value)),
+                });
+                ConstraintKind::Eq(self.new_const_type(TypeTree::Tuple(Vec::new())))
+            }
+        };
+        self.constraints.push(Constraint {
+            object: ty,
+            kind: ck,
+        });
         id
-    }
-
-    fn push_constrain(&mut self, object: TypeId, kind: ConstraintKind) {
-        self.constraints.push(Constraint { object, kind });
     }
 
     fn new_type(&mut self) -> TypeId {
@@ -137,10 +199,41 @@ impl LoweredASTManager {
         id
     }
 
-    pub(super) fn take_node(&mut self, ast_id: ASTId) -> LoweredAST {
-        let node = self.nodes.get_mut(ast_id.0).unwrap();
-        debug_assert_ne!(node, &mut LoweredAST::never());
-        std::mem::replace(node, LoweredAST::never())
+    fn new_const_type(&mut self, ty: TypeTree) -> TypeId {
+        if let Some(id) = self.const_types.get(&ty) {
+            return *id;
+        }
+        let tid = match ty.clone() {
+            TypeTree::Leaf(type_id) => return type_id,
+            TypeTree::Arrow { from, to } => {
+                let ty = self.new_type();
+                let from = self.new_const_type(*from);
+                let to = self.new_const_type(*to);
+                self.constraints.push(Constraint {
+                    object: ty,
+                    kind: ConstraintKind::Arrow { from, to },
+                });
+                ty
+            }
+            TypeTree::Tuple(type_trees) => {
+                let ty = self.new_type();
+                let mut v = Vec::new();
+                for tt in type_trees {
+                    v.push(self.new_const_type(tt));
+                }
+                self.constraints.push(Constraint {
+                    object: ty,
+                    kind: ConstraintKind::Tuple(v),
+                });
+                ty
+            }
+        };
+        self.const_types.insert(ty, tid);
+        tid
+    }
+
+    pub(super) fn get_type(&self, ast_id: ASTId) -> TypeId {
+        self.get_node(ast_id).ty
     }
 
     pub(super) fn get_node(&self, ast_id: ASTId) -> LoweredAST {
@@ -291,7 +384,7 @@ impl Scope {
             return capture.fake_parameter;
         }
 
-        let fake_parameter = manager.new_node(LoweredASTKind::FakeParameter);
+        let fake_parameter = manager.new_node(LoweredASTKind::FakeParameter { origin: id });
         self.captures.insert(
             id,
             Capture {

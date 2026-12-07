@@ -209,7 +209,7 @@ impl Compiler {
                 self.emit_func(function, new_func, &captures);
             }
             LoweredASTKind::Literal(literal) => self.emit_const(function, literal),
-            LoweredASTKind::Parameter | LoweredASTKind::FakeParameter => {
+            LoweredASTKind::Parameter | LoweredASTKind::FakeParameter { .. } => {
                 let addr = self.get_addr(ast.id);
                 self.load(function, addr);
             }
