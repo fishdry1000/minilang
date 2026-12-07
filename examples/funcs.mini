@@ -2,7 +2,7 @@ a = 3,
 inc = n -> n + a,
 print(inc 1),
 apply = (f, x) -> f x,
-print(apply(inc, 67)),
+print(apply(inc, a)),
 
 // 4
-// 70
+// 6

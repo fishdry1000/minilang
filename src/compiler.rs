@@ -2,7 +2,7 @@ mod codegen;
 mod lowering;
 use std::fmt;
 
-use crate::{error::CompileError, parser::AST};
+use crate::{compiler::lowering::ASTId, error::CompileError, parser::AST};
 
 pub type Function = usize;
 pub type Reg = usize;
@@ -40,7 +40,7 @@ impl fmt::Display for Code {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Literal {
     Int(i64),
     Float(f64),
@@ -58,11 +58,6 @@ impl Literal {
     }
 }
 
-struct Capture {
-    source: Reg,
-    local: Reg,
-}
-
 impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -73,13 +68,9 @@ impl fmt::Display for Literal {
         }
     }
 }
-pub struct ByteCode(pub Vec<Vec<Code>>);
 
-impl ByteCode {
-    fn new() -> Self {
-        ByteCode(Vec::new())
-    }
-}
+#[derive(Debug, Default)]
+pub struct ByteCode(pub Vec<Vec<Code>>);
 
 impl fmt::Display for ByteCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -130,7 +121,6 @@ impl RegisterAllocator {
 }
 
 pub fn compile(code: AST) -> Result<ByteCode, CompileError> {
-    let mut ra = RegisterAllocator::new();
-    let code = lowering::lower(code, &mut ra)?;
-    Ok(codegen::compile(code, ra))
+    let code = lowering::LoweredASTManager::lower(code)?;
+    Ok(codegen::compile(code))
 }

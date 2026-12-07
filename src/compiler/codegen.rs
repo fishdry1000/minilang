@@ -1,24 +1,35 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::compiler::{
-    ByteCode, Capture, Code, Function, Literal, NEXT_ADDRESS, Reg, RegisterAllocator, SAVED_BASE,
+    ByteCode, Code, Function, Literal, NEXT_ADDRESS, Reg, RegisterAllocator, SAVED_BASE,
     builtin_operation,
-    lowering::{LoweredAST, Pattern},
+    lowering::{ASTId, Capture, LoweredASTKind, LoweredASTManager},
 };
 
 pub(super) struct Compiler {
     byte_code: ByteCode,
     ra: RegisterAllocator,
+    manager: LoweredASTManager,
+    registers: HashMap<ASTId, Reg>,
     builtins: HashMap<String, Function>,
 }
 
 impl Compiler {
-    fn new(ra: RegisterAllocator) -> Self {
+    fn new(manager: LoweredASTManager) -> Self {
         Self {
-            byte_code: ByteCode::new(),
-            ra,
+            byte_code: ByteCode::default(),
+            ra: RegisterAllocator::new(),
+            manager,
+            registers: HashMap::new(),
             builtins: HashMap::new(),
         }
+    }
+
+    fn get_reg(&mut self, ast: ASTId) -> Reg {
+        *self
+            .registers
+            .entry(ast)
+            .or_insert_with(|| self.ra.new_register())
     }
 
     fn builtin_function(&mut self, name: &str) -> Option<Function> {
@@ -110,34 +121,38 @@ impl Compiler {
 
     fn emit_func(&mut self, function: Function, label: Function, captures: &[Capture]) {
         self.emit(function, Code::Push(Literal::Function(label)));
-        for capture in captures {
-            self.load(function, capture.source);
+        for &capture in captures {
+            let reg = self.get_reg(capture.origin);
+            self.load(function, reg);
         }
         self.allocate(function, captures.len() + 1);
         self.allocate(function, 1);
     }
 
-    fn bind(&mut self, pattern: Pattern, function: Function) {
+    fn bind(&mut self, pattern: ASTId, function: Function) {
+        let pattern = self.manager.get_node(pattern);
+        let reg = self.get_reg(pattern.id);
         self.emit(function, Code::Deref);
-        match pattern {
-            Pattern::Tuple(patterns) => {
-                let base = self.ra.new_register();
-                self.store(function, base);
+        match pattern.kind {
+            LoweredASTKind::Tuple(patterns) => {
+                self.store(function, reg);
                 for (index, pattern) in patterns.into_iter().enumerate() {
-                    self.load_field(function, base, index);
+                    self.load_field(function, reg, index);
                     self.bind(pattern, function);
                 }
             }
-            Pattern::Register(register) => self.store(function, register),
+            LoweredASTKind::Parameter => self.store(function, reg),
+            _ => unreachable!("lowering guarantees a pattern"),
         }
     }
 
     // Every expression leaves one reference on the stack.
-    fn compile_ast(&mut self, ast: LoweredAST, function: Function) {
-        match ast {
-            LoweredAST::Call { callee, argument } => {
-                self.compile_ast(*argument, function);
-                self.compile_ast(*callee, function);
+    fn compile_ast(&mut self, ast: ASTId, function: Function) {
+        let ast = self.manager.get_node(ast);
+        match ast.kind {
+            LoweredASTKind::Call { callee, argument } => {
+                self.compile_ast(argument, function);
+                self.compile_ast(callee, function);
                 self.emit(function, Code::Deref);
                 self.store(function, SAVED_BASE);
                 self.load(function, SAVED_BASE);
@@ -145,31 +160,33 @@ impl Compiler {
                 self.emit(function, Code::Call);
                 self.allocate(function, 1);
             }
-            LoweredAST::Transform {
+            LoweredASTKind::Transform {
                 parameter,
                 body,
                 captures,
             } => {
                 let new_func = self.new_function(Vec::new());
                 self.store(new_func, SAVED_BASE);
-                for (index, capture) in captures.iter().enumerate() {
+                for (index, &capture) in captures.iter().enumerate() {
                     self.load_field(new_func, SAVED_BASE, index + 1);
-                    self.store(new_func, capture.local);
+                    let reg = self.get_reg(capture.fake_parameter);
+                    self.store(new_func, reg);
                 }
                 self.bind(parameter, new_func);
-                self.compile_ast(*body, new_func);
+                self.compile_ast(body, new_func);
                 self.emit(new_func, Code::Deref);
                 self.emit_func(function, new_func, &captures);
             }
-            LoweredAST::Literal(literal) => self.emit_const(function, literal),
-            LoweredAST::Reference(register) => {
-                self.emit(function, Code::Push(Literal::Reference(register)));
+            LoweredASTKind::Literal(literal) => self.emit_const(function, literal),
+            LoweredASTKind::Parameter | LoweredASTKind::FakeParameter => {
+                let reg = self.get_reg(ast.id);
+                self.emit(function, Code::Push(Literal::Reference(reg)));
             }
-            LoweredAST::Builtin(name) => {
+            LoweredASTKind::Builtin(name) => {
                 let builtin = self.builtin_function(&name).unwrap();
                 self.emit_func(function, builtin, &[]);
             }
-            LoweredAST::Tuple(items) => {
+            LoweredASTKind::Tuple(items) => {
                 let len = items.len();
                 for item in items {
                     self.compile_ast(item, function);
@@ -177,38 +194,47 @@ impl Compiler {
                 self.allocate(function, len);
                 self.allocate(function, 1);
             }
-            LoweredAST::Union {
+            LoweredASTKind::Union {
                 value,
                 index,
                 len: _,
             } => {
                 self.emit(function, Code::Push(Literal::Int(index as i64)));
-                self.compile_ast(*value, function);
+                self.compile_ast(value, function);
                 self.allocate(function, 2);
                 self.allocate(function, 1);
             }
-            LoweredAST::Bind {
-                pattern,
-                initializers,
-                value,
-            } => {
-                for (source, target) in initializers {
-                    self.emit(function, Code::Push(Literal::Reference(source)));
-                    self.store(function, target);
-                }
-                self.compile_ast(*value, function);
+            LoweredASTKind::Bind { pattern, value } => {
+                self.set(function, pattern);
+                self.compile_ast(value, function);
                 self.bind(pattern, function);
                 self.allocate(function, 0);
                 self.allocate(function, 1);
             }
         }
     }
+
+    fn set(&mut self, function: Function, pattern: ASTId) {
+        let pattern = self.manager.get_node(pattern);
+        match pattern.kind {
+            LoweredASTKind::Tuple(items) => {
+                items.iter().for_each(|&item| self.set(function, item));
+            }
+            LoweredASTKind::Parameter => {
+                let reg = self.get_reg(pattern.id);
+                self.emit(function, Code::Push(Literal::Reference(reg)));
+                self.store(function, reg);
+            }
+            _ => unreachable!("lowering guarantees a pattern"),
+        }
+    }
 }
 
-pub(super) fn compile(code: LoweredAST, ra: RegisterAllocator) -> ByteCode {
-    let mut compiler = Compiler::new(ra);
+pub(super) fn compile(code: LoweredASTManager) -> ByteCode {
+    let root = code.get_root();
+    let mut compiler = Compiler::new(code);
     let entry = compiler.new_function(Vec::new());
-    compiler.compile_ast(code, entry);
+    compiler.compile_ast(root, entry);
 
     // Dynamic allocations start after all registers assigned during compilation.
     compiler.byte_code.0[entry].splice(

@@ -1,0 +1,8 @@
+make = x -> (() -> x),
+first = make 1,
+second = make 2,
+print(first()),
+print(second())
+
+// 1
+// 2
