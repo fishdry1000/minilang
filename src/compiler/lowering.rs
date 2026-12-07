@@ -160,7 +160,7 @@ impl LoweredASTManager {
                 Const::Float(value) => LoweredASTKind::Literal(Literal::Float(value)),
                 Const::Str(_) => todo!(),
                 Const::Name(name) => match scope.bindings.get(&name) {
-                    Some(&register) => return Ok(scope.read(register, self)),
+                    Some(&addr) => return Ok(scope.read(addr, self)),
                     None if builtin_operation(&name).is_some() => LoweredASTKind::Builtin(name),
                     None => return Err(CompileError::NameNotBound(name)),
                 },
@@ -213,7 +213,7 @@ impl LoweredASTManager {
         scope: &mut Scope,
     ) -> Result<ASTId, CompileError> {
         let mut local = scope.child();
-        let parameter = self.resolve_pattern(parameter, &mut local)?;
+        let parameter = self.resolve_pattern(parameter, &mut local.bindings)?;
         let body = self.lower_inner(body, &mut local)?;
         for capture in local.captures.values_mut() {
             capture.origin = scope.read(capture.origin, self)
@@ -231,23 +231,35 @@ impl LoweredASTManager {
         value: AST,
         scope: &mut Scope,
     ) -> Result<ASTId, CompileError> {
-        let pattern = self.resolve_pattern(pattern, scope)?;
+        let mut bindings = HashMap::new();
+        let pattern = self.resolve_pattern(pattern, &mut bindings)?;
+        // A new name can refer to itself. A shadowing RHS still sees the old name.
+        for (name, &id) in &bindings {
+            if builtin_operation(name).is_none() {
+                scope.bindings.entry(name.clone()).or_insert(id);
+            }
+        }
         let value = self.lower_inner(value, scope)?;
+        scope.bindings.extend(bindings);
         Ok(self.new_node(LoweredASTKind::Bind { pattern, value }))
     }
 
-    fn resolve_pattern(&mut self, pattern: AST, scope: &mut Scope) -> Result<ASTId, CompileError> {
+    fn resolve_pattern(
+        &mut self,
+        pattern: AST,
+        bindings: &mut HashMap<String, ASTId>,
+    ) -> Result<ASTId, CompileError> {
         Ok(match pattern.value {
             ASTKind::Tuple(items) => {
                 let ids = items
                     .into_iter()
-                    .map(|item| self.resolve_pattern(item, scope))
+                    .map(|item| self.resolve_pattern(item, bindings))
                     .collect::<Result<Vec<ASTId>, _>>()?;
                 self.new_node(LoweredASTKind::Tuple(ids))
             }
             ASTKind::Const(Const::Name(name)) => {
                 let id = self.new_node(LoweredASTKind::Parameter);
-                scope.binding(name, id);
+                bindings.insert(name, id);
                 id
             }
             _ => return Err(CompileError::PatternError),
@@ -269,10 +281,6 @@ impl Scope {
             outer_vars: self.bindings.values().copied().collect(),
             captures: HashMap::new(),
         }
-    }
-
-    fn binding(&mut self, name: String, id: ASTId) {
-        self.bindings.insert(name, id);
     }
 
     fn read(&mut self, id: ASTId, manager: &mut LoweredASTManager) -> ASTId {

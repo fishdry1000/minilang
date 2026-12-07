@@ -1,16 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::compiler::{
-    ByteCode, Code, Function, Literal, NEXT_ADDRESS, Reg, RegisterAllocator, SAVED_BASE,
-    builtin_operation,
+    Address, AddressAllocator, ByteCode, CALL_ARGUMENT, COMMON_DATA_START, Code, Function, Literal,
+    NEXT_ADDRESS, SAVED_BASE, builtin_operation,
     lowering::{ASTId, Capture, LoweredASTKind, LoweredASTManager},
 };
 
 pub(super) struct Compiler {
     byte_code: ByteCode,
-    ra: RegisterAllocator,
+    ra: AddressAllocator,
     manager: LoweredASTManager,
-    registers: HashMap<ASTId, Reg>,
+    addresses: HashMap<ASTId, Address>,
+    locals: Vec<BTreeSet<Address>>,
     builtins: HashMap<String, Function>,
 }
 
@@ -18,18 +19,19 @@ impl Compiler {
     fn new(manager: LoweredASTManager) -> Self {
         Self {
             byte_code: ByteCode::default(),
-            ra: RegisterAllocator::new(),
+            ra: AddressAllocator::new(),
             manager,
-            registers: HashMap::new(),
+            addresses: HashMap::new(),
+            locals: Vec::new(),
             builtins: HashMap::new(),
         }
     }
 
-    fn get_reg(&mut self, ast: ASTId) -> Reg {
+    fn get_addr(&mut self, ast: ASTId) -> Address {
         *self
-            .registers
+            .addresses
             .entry(ast)
-            .or_insert_with(|| self.ra.new_register())
+            .or_insert_with(|| self.ra.new_address())
     }
 
     fn builtin_function(&mut self, name: &str) -> Option<Function> {
@@ -47,7 +49,7 @@ impl Compiler {
             self.emit(function, Code::Print);
             self.allocate(function, 0);
         } else {
-            let argument = self.ra.new_register();
+            let argument = self.ra.new_address();
             self.store(function, argument);
             for offset in 0..2 {
                 self.load_field(function, argument, offset);
@@ -62,6 +64,7 @@ impl Compiler {
 
     fn new_function(&mut self, instructions: Vec<Code>) -> Function {
         self.byte_code.0.push(instructions);
+        self.locals.push(BTreeSet::new());
         self.byte_code.0.len() - 1
     }
 
@@ -69,17 +72,20 @@ impl Compiler {
         self.byte_code.0.get_mut(function).unwrap().push(code);
     }
 
-    fn store(&mut self, function: Function, register: Reg) {
-        self.emit(function, Code::Push(Literal::Reference(register)));
+    fn store(&mut self, function: Function, addr: Address) {
+        if addr >= COMMON_DATA_START {
+            self.locals[function].insert(addr);
+        }
+        self.emit(function, Code::Push(Literal::Address(addr)));
         self.emit(function, Code::Store);
     }
 
-    fn load(&mut self, function: Function, register: Reg) {
-        self.emit(function, Code::Push(Literal::Reference(register)));
+    fn load(&mut self, function: Function, addr: Address) {
+        self.emit(function, Code::Push(Literal::Address(addr)));
         self.emit(function, Code::Deref);
     }
 
-    fn field_address(&mut self, function: Function, base: Reg, offset: usize) {
+    fn field_address(&mut self, function: Function, base: Address, offset: usize) {
         self.load(function, base);
         if offset != 0 {
             self.emit(function, Code::Push(Literal::Int(offset as i64)));
@@ -87,7 +93,7 @@ impl Compiler {
         }
     }
 
-    fn load_field(&mut self, function: Function, base: Reg, offset: usize) {
+    fn load_field(&mut self, function: Function, base: Address, offset: usize) {
         self.field_address(function, base, offset);
         self.emit(function, Code::Deref);
     }
@@ -102,16 +108,42 @@ impl Compiler {
 
         self.load(function, NEXT_ADDRESS);
         self.store(function, SAVED_BASE);
-        self.load(function, SAVED_BASE);
-        self.emit(function, Code::Push(Literal::Int(len as i64)));
-        self.emit(function, Code::Add);
-        self.store(function, NEXT_ADDRESS);
+        self.advance_heap(function, len);
 
         for offset in (0..len).rev() {
             self.field_address(function, SAVED_BASE, offset);
             self.emit(function, Code::Store);
         }
         self.load(function, SAVED_BASE);
+    }
+
+    fn advance_heap(&mut self, function: Function, len: usize) {
+        self.load(function, NEXT_ADDRESS);
+        self.emit(function, Code::Push(Literal::Int(len as i64)));
+        self.emit(function, Code::Add);
+        self.store(function, NEXT_ADDRESS);
+    }
+
+    fn emit_call(&mut self, function: Function) {
+        self.emit(function, Code::Deref);
+        self.store(function, SAVED_BASE);
+        self.store(function, CALL_ARGUMENT);
+
+        // A reentrant call can overwrite the caller's static slots.
+        let locals: Vec<_> = self.locals[function].iter().copied().collect();
+        for &slot in &locals {
+            self.load(function, slot);
+        }
+        self.load(function, CALL_ARGUMENT);
+        self.load(function, SAVED_BASE);
+        self.load_field(function, SAVED_BASE, 0);
+        self.emit(function, Code::Call);
+        self.store(function, SAVED_BASE);
+        for slot in locals.into_iter().rev() {
+            self.store(function, slot);
+        }
+        self.load(function, SAVED_BASE);
+        self.allocate(function, 1);
     }
 
     fn emit_const(&mut self, function: Function, literal: Literal) {
@@ -122,8 +154,8 @@ impl Compiler {
     fn emit_func(&mut self, function: Function, label: Function, captures: &[Capture]) {
         self.emit(function, Code::Push(Literal::Function(label)));
         for &capture in captures {
-            let reg = self.get_reg(capture.origin);
-            self.load(function, reg);
+            let addr = self.get_addr(capture.origin);
+            self.load(function, addr);
         }
         self.allocate(function, captures.len() + 1);
         self.allocate(function, 1);
@@ -131,17 +163,20 @@ impl Compiler {
 
     fn bind(&mut self, pattern: ASTId, function: Function) {
         let pattern = self.manager.get_node(pattern);
-        let reg = self.get_reg(pattern.id);
+        let addr = self.get_addr(pattern.id);
         self.emit(function, Code::Deref);
         match pattern.kind {
             LoweredASTKind::Tuple(patterns) => {
-                self.store(function, reg);
+                self.store(function, addr);
                 for (index, pattern) in patterns.into_iter().enumerate() {
-                    self.load_field(function, reg, index);
+                    self.load_field(function, addr, index);
                     self.bind(pattern, function);
                 }
             }
-            LoweredASTKind::Parameter => self.store(function, reg),
+            LoweredASTKind::Parameter => {
+                self.load(function, addr);
+                self.emit(function, Code::Store);
+            }
             _ => unreachable!("lowering guarantees a pattern"),
         }
     }
@@ -153,12 +188,7 @@ impl Compiler {
             LoweredASTKind::Call { callee, argument } => {
                 self.compile_ast(argument, function);
                 self.compile_ast(callee, function);
-                self.emit(function, Code::Deref);
-                self.store(function, SAVED_BASE);
-                self.load(function, SAVED_BASE);
-                self.load_field(function, SAVED_BASE, 0);
-                self.emit(function, Code::Call);
-                self.allocate(function, 1);
+                self.emit_call(function);
             }
             LoweredASTKind::Transform {
                 parameter,
@@ -169,9 +199,10 @@ impl Compiler {
                 self.store(new_func, SAVED_BASE);
                 for (index, &capture) in captures.iter().enumerate() {
                     self.load_field(new_func, SAVED_BASE, index + 1);
-                    let reg = self.get_reg(capture.fake_parameter);
-                    self.store(new_func, reg);
+                    let addr = self.get_addr(capture.fake_parameter);
+                    self.store(new_func, addr);
                 }
+                self.initialize_bindings(parameter, new_func);
                 self.bind(parameter, new_func);
                 self.compile_ast(body, new_func);
                 self.emit(new_func, Code::Deref);
@@ -179,8 +210,8 @@ impl Compiler {
             }
             LoweredASTKind::Literal(literal) => self.emit_const(function, literal),
             LoweredASTKind::Parameter | LoweredASTKind::FakeParameter => {
-                let reg = self.get_reg(ast.id);
-                self.emit(function, Code::Push(Literal::Reference(reg)));
+                let addr = self.get_addr(ast.id);
+                self.load(function, addr);
             }
             LoweredASTKind::Builtin(name) => {
                 let builtin = self.builtin_function(&name).unwrap();
@@ -205,7 +236,7 @@ impl Compiler {
                 self.allocate(function, 1);
             }
             LoweredASTKind::Bind { pattern, value } => {
-                self.set(function, pattern);
+                self.initialize_bindings(pattern, function);
                 self.compile_ast(value, function);
                 self.bind(pattern, function);
                 self.allocate(function, 0);
@@ -214,16 +245,24 @@ impl Compiler {
         }
     }
 
-    fn set(&mut self, function: Function, pattern: ASTId) {
+    // Closures and tuples can retain these addresses after the frame returns.
+    fn initialize_bindings(&mut self, pattern: ASTId, function: Function) {
         let pattern = self.manager.get_node(pattern);
         match pattern.kind {
             LoweredASTKind::Tuple(items) => {
-                items.iter().for_each(|&item| self.set(function, item));
+                for item in items {
+                    self.initialize_bindings(item, function);
+                }
             }
             LoweredASTKind::Parameter => {
-                let reg = self.get_reg(pattern.id);
-                self.emit(function, Code::Push(Literal::Reference(reg)));
-                self.store(function, reg);
+                let addr = self.get_addr(pattern.id);
+                self.load(function, NEXT_ADDRESS);
+                self.advance_heap(function, 1);
+                self.store(function, addr);
+                // Materialize the binding before its initializer can read it.
+                self.emit(function, Code::Push(Literal::Int(0)));
+                self.load(function, addr);
+                self.emit(function, Code::Store);
             }
             _ => unreachable!("lowering guarantees a pattern"),
         }
@@ -236,12 +275,12 @@ pub(super) fn compile(code: LoweredASTManager) -> ByteCode {
     let entry = compiler.new_function(Vec::new());
     compiler.compile_ast(root, entry);
 
-    // Dynamic allocations start after all registers assigned during compilation.
+    // Dynamic allocations start after all addresses assigned during compilation.
     compiler.byte_code.0[entry].splice(
         ..0,
         [
             Code::Push(Literal::Int(compiler.ra.get_next() as i64)),
-            Code::Push(Literal::Reference(NEXT_ADDRESS)),
+            Code::Push(Literal::Address(NEXT_ADDRESS)),
             Code::Store,
         ],
     );

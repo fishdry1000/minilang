@@ -1,10 +1,10 @@
 use crate::{
-    compiler::{ByteCode, Code, Function, Reg},
+    compiler::{Address, ByteCode, Code, Function},
     error::VMError,
 };
 
 pub fn run(code: &ByteCode) -> Result<(), VMError> {
-    run_inner(code, 0, &mut Vec::new(), &mut vec![0u64; 1024])
+    run_inner(code, 0, &mut Vec::new(), &mut vec![0])
 }
 
 type Slot = u64;
@@ -13,33 +13,38 @@ fn run_inner(
     code: &ByteCode,
     function: Function,
     stack: &mut Vec<Slot>,
-    reg: &mut Vec<Slot>,
+    heap: &mut Vec<Slot>,
 ) -> Result<(), VMError> {
     let Some(function) = code.0.get(function) else {
         return Err(VMError::NoSuchFunction(function));
     };
 
     for c in function {
-        // println!(">>>{c}");
         match c {
             Code::Call => run_inner(
                 code,
                 stack.pop().ok_or(VMError::EmptyStack(Code::Call))? as Function,
                 stack,
-                reg,
+                heap,
             )?,
             Code::Push(literal) => stack.push(literal.to_bits()),
             Code::Store => {
-                let address = stack.pop().ok_or(VMError::EmptyStack(Code::Store))? as Reg;
+                let address = stack.pop().ok_or(VMError::EmptyStack(Code::Store))? as Address;
                 let value = stack.pop().ok_or(VMError::EmptyStack(Code::Store))?;
-                *reg.get_mut(address)
-                    .ok_or(VMError::RegisterOutOfBound(address))? = value;
+                if address >= heap.len() {
+                    let len = address
+                        .checked_add(1)
+                        .ok_or(VMError::AddressOutOfBound(address))?;
+                    heap.try_reserve(len - heap.len())
+                        .map_err(|_| VMError::AddressOutOfBound(address))?;
+                    heap.resize(len, 0);
+                }
+                heap[address] = value;
             }
             Code::Deref => {
                 let address = stack.last_mut().ok_or(VMError::EmptyStack(Code::Deref))?;
-                *address = *reg
-                    .get(*address as usize)
-                    .ok_or(VMError::RegisterOutOfBound(*address as usize))?
+                let slot = *address as Address;
+                *address = *heap.get(slot).ok_or(VMError::AddressOutOfBound(slot))?;
             }
             Code::Print => {
                 println!("{}", stack.pop().ok_or(VMError::EmptyStack(Code::Print))?)

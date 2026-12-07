@@ -2,10 +2,10 @@ mod codegen;
 mod lowering;
 use std::fmt;
 
-use crate::{compiler::lowering::ASTId, error::CompileError, parser::AST};
+use crate::{error::CompileError, parser::AST};
 
 pub type Function = usize;
-pub type Reg = usize;
+pub type Address = usize;
 
 #[derive(Debug)]
 pub enum Code {
@@ -45,7 +45,7 @@ pub enum Literal {
     Int(i64),
     Float(f64),
     Function(Function),
-    Reference(Reg),
+    Address(Address),
 }
 
 impl Literal {
@@ -53,7 +53,7 @@ impl Literal {
         match self {
             Literal::Int(i) => *i as u64,
             Literal::Float(f) => f.to_bits(),
-            Literal::Function(v) | Literal::Reference(v) => *v as u64,
+            Literal::Function(v) | Literal::Address(v) => *v as u64,
         }
     }
 }
@@ -64,7 +64,7 @@ impl fmt::Display for Literal {
             Literal::Int(i) => write!(f, "i {i}"),
             Literal::Float(fl) => write!(f, "f {fl}"),
             Literal::Function(label) => write!(f, "@ {label}"),
-            Literal::Reference(register) => write!(f, "& {register}"),
+            Literal::Address(addr) => write!(f, "& {addr}"),
         }
     }
 }
@@ -95,27 +95,29 @@ fn builtin_operation(name: &str) -> Option<Code> {
     })
 }
 
-struct RegisterAllocator {
-    next: Reg,
+struct AddressAllocator {
+    next: Address,
 }
 
-const NEXT_ADDRESS: Reg = 0;
-const SAVED_BASE: Reg = 1;
+const NEXT_ADDRESS: Address = 0;
+const SAVED_BASE: Address = 1;
+const CALL_ARGUMENT: Address = 2;
+const COMMON_DATA_START: Address = 3;
 
-impl RegisterAllocator {
-    fn new_register(&mut self) -> Reg {
+impl AddressAllocator {
+    fn new_address(&mut self) -> Address {
         let r = self.next;
         self.next += 1;
         r
     }
 
-    fn get_next(&self) -> Reg {
+    fn get_next(&self) -> Address {
         self.next
     }
 
     fn new() -> Self {
-        RegisterAllocator {
-            next: SAVED_BASE + 1,
+        AddressAllocator {
+            next: COMMON_DATA_START,
         }
     }
 }

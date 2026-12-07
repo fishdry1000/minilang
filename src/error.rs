@@ -3,7 +3,7 @@ use std::ops::Range;
 use thiserror::Error;
 
 use crate::{
-    compiler::{Code, Function, Reg},
+    compiler::{Address, Code, Function},
     parser::{AST, ASTKind},
 };
 
@@ -55,5 +55,5 @@ pub enum VMError {
     #[error("empty stack error: {0}")]
     EmptyStack(Code),
     #[error("out of bound: {0}")]
-    RegisterOutOfBound(Reg),
+    AddressOutOfBound(Address),
 }
