@@ -1,0 +1,6 @@
+make = x -> (f = () -> (print x, f), f),
+(_, first) = make 1,
+(_, second) = make 2,
+(_, next) = first(),
+second(),
+next()

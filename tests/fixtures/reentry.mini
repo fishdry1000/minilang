@@ -1,0 +1,4 @@
+run = (x, k) -> (k(), print x),
+done = () -> (),
+callback = () -> (run(2, done), ()),
+run(1, callback)
