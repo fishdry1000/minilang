@@ -47,7 +47,12 @@ fn run_inner(
                 *address = *heap.get(slot).ok_or(VMError::AddressOutOfBound(slot))?;
             }
             Code::Print => {
-                println!("{}", stack.pop().ok_or(VMError::EmptyStack(Code::Print))?)
+                let num = stack.pop().ok_or(VMError::EmptyStack(Code::Print))? as i64;
+                println!("{num}")
+            }
+            Code::PrintFloat => {
+                let num = f64::from_bits(stack.pop().ok_or(VMError::EmptyStack(Code::PrintFloat))?);
+                println!("{num}")
             }
             Code::Add => {
                 let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Add))?;

@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::compiler::{
-    Address, AddressAllocator, ByteCode, CALL_ARGUMENT, COMMON_DATA_START, Code, Function, Literal,
-    NEXT_ADDRESS, SAVED_BASE, builtin_operation,
+    Address, AddressAllocator, Builtin, ByteCode, CALL_ARGUMENT, COMMON_DATA_START, Code, Function,
+    Literal, NEXT_ADDRESS, SAVED_BASE,
     lowering::{ASTId, Capture, LoweredASTKind, LoweredASTManager},
 };
 
@@ -12,7 +12,7 @@ pub(super) struct Compiler {
     manager: LoweredASTManager,
     addresses: HashMap<ASTId, Address>,
     locals: Vec<BTreeSet<Address>>,
-    builtins: HashMap<String, Function>,
+    builtins: HashMap<Builtin, Function>,
 }
 
 impl Compiler {
@@ -34,12 +34,18 @@ impl Compiler {
             .or_insert_with(|| self.ra.new_address())
     }
 
-    fn builtin_function(&mut self, name: &str) -> Option<Function> {
-        if let Some(&function) = self.builtins.get(name) {
+    fn builtin_function(&mut self, builtin: Builtin) -> Option<Function> {
+        if let Some(&function) = self.builtins.get(&builtin) {
             return Some(function);
         }
 
-        let operation = builtin_operation(name)?;
+        let operation = match builtin {
+            Builtin::Print => Code::Print,
+            Builtin::Add => Code::Add,
+            Builtin::Mul => Code::Mul,
+            Builtin::Sub => Code::Sub,
+            Builtin::Dev => Code::Dev,
+        };
 
         let function = self.new_function(Vec::new());
         // The stack contains the argument reference and then the closure base.
@@ -58,7 +64,7 @@ impl Compiler {
             self.emit(function, operation);
         }
 
-        self.builtins.insert(name.to_owned(), function);
+        self.builtins.insert(builtin, function);
         Some(function)
     }
 
@@ -213,8 +219,8 @@ impl Compiler {
                 let addr = self.get_addr(ast.id);
                 self.load(function, addr);
             }
-            LoweredASTKind::Builtin(name) => {
-                let builtin = self.builtin_function(&name).unwrap();
+            LoweredASTKind::Builtin(builtin) => {
+                let builtin = self.builtin_function(builtin).unwrap();
                 self.emit_func(function, builtin, &[]);
             }
             LoweredASTKind::Tuple(items) => {

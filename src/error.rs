@@ -3,7 +3,7 @@ use std::ops::Range;
 use thiserror::Error;
 
 use crate::{
-    compiler::{Address, Code, Function},
+    compiler::{Address, Code, Function, lowering::TypeTree},
     parser::{AST, ASTKind},
 };
 
@@ -46,6 +46,8 @@ pub enum CompileError {
     NameNotBound(String),
     #[error("not callable")]
     NotCallable(AST),
+    #[error("mismatched type: {0:?}, excepted: {1:?}")]
+    MismatchedType(TypeTree, TypeTree),
 }
 
 #[derive(Debug, Error)]

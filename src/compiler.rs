@@ -1,5 +1,5 @@
 mod codegen;
-mod lowering;
+pub(crate) mod lowering;
 use std::fmt;
 
 use crate::{error::CompileError, parser::AST};
@@ -15,6 +15,7 @@ pub enum Code {
     Deref,
 
     Print,
+    PrintFloat,
 
     Add,
     Mul,
@@ -31,6 +32,7 @@ impl fmt::Display for Code {
             Code::Deref => write!(f, "deref"),
 
             Code::Print => write!(f, "print"),
+            Code::PrintFloat => write!(f, "print_float"),
 
             Code::Add => write!(f, "add"),
             Code::Mul => write!(f, "mul"),
@@ -84,13 +86,22 @@ impl fmt::Display for ByteCode {
     }
 }
 
-fn builtin_operation(name: &str) -> Option<Code> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Builtin {
+    Print,
+    Add,
+    Mul,
+    Sub,
+    Dev,
+}
+
+fn builtin_operation(name: &str) -> Option<Builtin> {
     Some(match name {
-        "print" => Code::Print,
-        "+" => Code::Add,
-        "*" => Code::Mul,
-        "-" => Code::Sub,
-        "/" => Code::Dev,
+        "print" => Builtin::Print,
+        "+" => Builtin::Add,
+        "*" => Builtin::Mul,
+        "-" => Builtin::Sub,
+        "/" => Builtin::Dev,
         _ => return None,
     })
 }

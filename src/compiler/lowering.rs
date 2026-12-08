@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    compiler::{Literal, builtin_operation},
+    algorithm::{ConflictSolver, UnionFind},
+    compiler::{Builtin, Literal, builtin_operation},
     error::CompileError,
     lexer::Const,
     parser::{AST, ASTKind},
@@ -23,7 +24,7 @@ pub(super) enum LoweredASTKind {
     FakeParameter {
         origin: ASTId,
     },
-    Builtin(String),
+    Builtin(Builtin),
     Tuple(Vec<ASTId>),
     Union {
         value: ASTId,
@@ -42,30 +43,22 @@ pub(super) struct Capture {
     pub(super) fake_parameter: ASTId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(super) struct ASTId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct TypeId(usize);
+pub enum TypeId {
+    Var(usize),
+    Int,
+    Float,
+    Unit,
+    Never,
+}
 
 #[derive(Debug, PartialEq, Clone)]
 pub(super) struct LoweredAST {
     pub(super) id: ASTId,
     pub(super) kind: LoweredASTKind,
     pub(super) ty: TypeId,
-}
-
-impl LoweredAST {
-    fn never() -> Self {
-        LoweredAST {
-            id: ASTId(0),
-            kind: LoweredASTKind::Union {
-                value: ASTId(0),
-                index: 0,
-                len: 0,
-            },
-            ty: TypeId(0),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -93,40 +86,227 @@ struct Constraint {
     kind: ConstraintKind,
 }
 
+#[derive(Debug, Clone)]
+enum TypeNode {
+    Tuple(Vec<TypeId>),
+    Union {
+        payload: TypeId,
+        index: usize,
+        len: usize,
+    },
+    Arrow {
+        from: TypeId,
+        to: TypeId,
+    },
+}
+
+#[derive(Debug, Default)]
+struct Unifier {
+    head: UnionFind<TypeId, TypeNode>,
+    solver: Solver,
+}
+
+#[derive(Debug, Default)]
+struct Solver {
+    constraints: Vec<Constraint>,
+}
+
+impl ConflictSolver<TypeNode> for Solver {
+    type Error = (TypeNode, TypeNode);
+    fn solve(&mut self, a: TypeNode, b: TypeNode) -> Result<TypeNode, Self::Error> {
+        match (a.clone(), b) {
+            (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => {
+                for (a, b) in a.into_iter().zip(b) {
+                    self.constraints.push(Constraint {
+                        object: a,
+                        kind: ConstraintKind::Eq(b),
+                    });
+                }
+            }
+            (
+                TypeNode::Union {
+                    payload: a,
+                    index: index_a,
+                    len: len_a,
+                },
+                TypeNode::Union {
+                    payload: b,
+                    index: index_b,
+                    len: len_b,
+                },
+            ) if index_a == index_b && len_a == len_b => {
+                self.constraints.push(Constraint {
+                    object: a,
+                    kind: ConstraintKind::Eq(b),
+                });
+            }
+            (
+                TypeNode::Arrow {
+                    from: from_a,
+                    to: to_a,
+                },
+                TypeNode::Arrow {
+                    from: from_b,
+                    to: to_b,
+                },
+            ) => {
+                self.constraints.push(Constraint {
+                    object: from_a,
+                    kind: ConstraintKind::Eq(from_b),
+                });
+                self.constraints.push(Constraint {
+                    object: to_a,
+                    kind: ConstraintKind::Eq(to_b),
+                });
+            }
+            (a, b) => return Err((a, b)),
+        }
+        Ok(a)
+    }
+}
+
+impl Unifier {
+    fn push_constraint(&mut self, constraint: Constraint) {
+        self.solver.constraints.push(constraint);
+    }
+
+    fn tree(&mut self, id: TypeId) -> TypeTree {
+        match self.head.get_head(&id).cloned() {
+            Some(node) => self.tree_from_node(node),
+            None => TypeTree::Leaf(id),
+        }
+    }
+
+    fn tree_from_node(&mut self, node: TypeNode) -> TypeTree {
+        match node {
+            TypeNode::Tuple(type_ids) => {
+                TypeTree::Tuple(type_ids.into_iter().map(|id| self.tree(id)).collect())
+            }
+            TypeNode::Union {
+                payload,
+                index,
+                len,
+            } => TypeTree::Union {
+                payload: Box::new(self.tree(payload)),
+                index,
+                len,
+            },
+            TypeNode::Arrow { from, to } => TypeTree::Arrow {
+                from: Box::new(self.tree(from)),
+                to: Box::new(self.tree(to)),
+            },
+        }
+    }
+
+    fn map_err(&mut self) -> impl FnMut((TypeNode, TypeNode)) -> CompileError {
+        |(a, b)| CompileError::MismatchedType(self.tree_from_node(a), self.tree_from_node(b))
+    }
+
+    fn unify(&mut self, constraint: Constraint) -> Result<(), CompileError> {
+        match constraint.kind {
+            ConstraintKind::Eq(type_id) => {
+                self.head
+                    .union(&constraint.object, &type_id, &mut self.solver)
+                    .map_err(self.map_err())?;
+            }
+            ConstraintKind::Tuple(type_ids) => self
+                .head
+                .set_head(
+                    &constraint.object,
+                    TypeNode::Tuple(type_ids),
+                    &mut self.solver,
+                )
+                .map_err(self.map_err())?,
+            ConstraintKind::Union {
+                payload,
+                index,
+                len,
+            } => self
+                .head
+                .set_head(
+                    &constraint.object,
+                    TypeNode::Union {
+                        payload,
+                        index,
+                        len,
+                    },
+                    &mut self.solver,
+                )
+                .map_err(self.map_err())?,
+            ConstraintKind::Arrow { from, to } => self
+                .head
+                .set_head(
+                    &constraint.object,
+                    TypeNode::Arrow { from, to },
+                    &mut self.solver,
+                )
+                .map_err(self.map_err())?,
+            call @ ConstraintKind::Call { callee, argument } => self
+                .head
+                .set_head(
+                    &callee,
+                    TypeNode::Arrow {
+                        from: argument,
+                        to: constraint.object,
+                    },
+                    &mut self.solver,
+                )
+                .map_err(self.map_err())?,
+        }
+        Ok(())
+    }
+
+    fn unify_all(&mut self) -> Result<(), CompileError> {
+        self.unify(Constraint {
+            object: TypeId::Never,
+            kind: ConstraintKind::Union {
+                payload: TypeId::Never,
+                index: 0,
+                len: 0,
+            },
+        })
+        .unwrap();
+        self.unify(Constraint {
+            object: TypeId::Unit,
+            kind: ConstraintKind::Tuple(Vec::new()),
+        })
+        .unwrap();
+        while let Some(constraint) = self.solver.constraints.pop() {
+            self.unify(constraint)?
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct LoweredASTManager {
     nodes: Vec<LoweredAST>,
-    constraints: Vec<Constraint>,
+    unifier: Unifier,
     const_types: HashMap<TypeTree, TypeId>,
     next_typeid: usize,
     root: ASTId,
 }
 
-const INT: TypeId = TypeId(0);
-const FLOAT: TypeId = TypeId(1);
-
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
-enum TypeTree {
+pub enum TypeTree {
     Leaf(TypeId),
-    Arrow { from: Box<Self>, to: Box<Self> },
+    Arrow {
+        from: Box<Self>,
+        to: Box<Self>,
+    },
     Tuple(Vec<Self>),
-}
-
-impl Default for LoweredASTManager {
-    fn default() -> Self {
-        Self {
-            nodes: Vec::new(),
-            constraints: Vec::new(),
-            next_typeid: 17,
-            const_types: HashMap::new(),
-            root: ASTId(0),
-        }
-    }
+    Union {
+        payload: Box<Self>,
+        index: usize,
+        len: usize,
+    },
 }
 
 impl LoweredASTManager {
     pub(super) fn lower(code: AST) -> Result<Self, CompileError> {
         let mut this = Self::default();
         this.root = this.lower_inner(code, &mut Scope::default())?;
+        this.unifier.unify_all()?;
         Ok(this)
     }
 
@@ -150,25 +330,26 @@ impl LoweredASTManager {
                 to: self.get_type(*body),
             },
             LoweredASTKind::Literal(literal) => match literal {
-                Literal::Int(_) => ConstraintKind::Eq(INT),
-                Literal::Float(_) => ConstraintKind::Eq(FLOAT),
+                Literal::Int(_) => ConstraintKind::Eq(TypeId::Int),
+                Literal::Float(_) => ConstraintKind::Eq(TypeId::Float),
                 _ => unreachable!("never constructed"),
             },
             LoweredASTKind::Parameter => return id,
             LoweredASTKind::FakeParameter { origin } => ConstraintKind::Eq(self.get_type(*origin)),
-            LoweredASTKind::Builtin(name) => match name.as_str() {
-                "*" | "+" | "-" | "/" => ConstraintKind::Arrow {
-                    from: self.new_const_type(TypeTree::Tuple(vec![
-                        TypeTree::Leaf(INT),
-                        TypeTree::Leaf(INT),
-                    ])),
-                    to: INT,
-                },
-                "print" => ConstraintKind::Arrow {
+            LoweredASTKind::Builtin(builtin) => match *builtin {
+                Builtin::Add | Builtin::Mul | Builtin::Sub | Builtin::Dev => {
+                    ConstraintKind::Arrow {
+                        from: self.new_const_type(TypeTree::Tuple(vec![
+                            TypeTree::Leaf(TypeId::Int),
+                            TypeTree::Leaf(TypeId::Int),
+                        ])),
+                        to: TypeId::Int,
+                    }
+                }
+                Builtin::Print => ConstraintKind::Arrow {
                     from: self.new_type(),
-                    to: self.new_const_type(TypeTree::Tuple(Vec::new())),
+                    to: TypeId::Unit,
                 },
-                _ => unreachable!(),
             },
             LoweredASTKind::Tuple(items) => {
                 ConstraintKind::Tuple(items.iter().map(|i| self.get_type(*i)).collect())
@@ -179,14 +360,14 @@ impl LoweredASTManager {
                 len: *len,
             },
             LoweredASTKind::Bind { pattern, value } => {
-                self.constraints.push(Constraint {
+                self.unifier.push_constraint(Constraint {
                     object: self.get_type(*pattern),
                     kind: ConstraintKind::Eq(self.get_type(*value)),
                 });
-                ConstraintKind::Eq(self.new_const_type(TypeTree::Tuple(Vec::new())))
+                ConstraintKind::Eq(TypeId::Unit)
             }
         };
-        self.constraints.push(Constraint {
+        self.unifier.push_constraint(Constraint {
             object: ty,
             kind: ck,
         });
@@ -194,7 +375,7 @@ impl LoweredASTManager {
     }
 
     fn new_type(&mut self) -> TypeId {
-        let id = TypeId(self.next_typeid);
+        let id = TypeId::Var(self.next_typeid);
         self.next_typeid += 1;
         id
     }
@@ -209,7 +390,7 @@ impl LoweredASTManager {
                 let ty = self.new_type();
                 let from = self.new_const_type(*from);
                 let to = self.new_const_type(*to);
-                self.constraints.push(Constraint {
+                self.unifier.push_constraint(Constraint {
                     object: ty,
                     kind: ConstraintKind::Arrow { from, to },
                 });
@@ -221,9 +402,26 @@ impl LoweredASTManager {
                 for tt in type_trees {
                     v.push(self.new_const_type(tt));
                 }
-                self.constraints.push(Constraint {
+                self.unifier.push_constraint(Constraint {
                     object: ty,
                     kind: ConstraintKind::Tuple(v),
+                });
+                ty
+            }
+            TypeTree::Union {
+                payload,
+                index,
+                len,
+            } => {
+                let ty = self.new_type();
+                let payload = self.new_const_type(*payload);
+                self.unifier.push_constraint(Constraint {
+                    object: ty,
+                    kind: ConstraintKind::Union {
+                        payload,
+                        index,
+                        len,
+                    },
                 });
                 ty
             }
@@ -254,8 +452,9 @@ impl LoweredASTManager {
                 Const::Str(_) => todo!(),
                 Const::Name(name) => match scope.bindings.get(&name) {
                     Some(&addr) => return Ok(scope.read(addr, self)),
-                    None if builtin_operation(&name).is_some() => LoweredASTKind::Builtin(name),
-                    None => return Err(CompileError::NameNotBound(name)),
+                    None => LoweredASTKind::Builtin(
+                        builtin_operation(&name).ok_or(CompileError::NameNotBound(name))?,
+                    ),
                 },
             },
             ASTKind::Tuple(items) => LoweredASTKind::Tuple(
