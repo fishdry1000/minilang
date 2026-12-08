@@ -24,6 +24,10 @@ pub(super) enum LoweredASTKind {
     FakeParameter {
         origin: ASTId,
     },
+    Reference {
+        slot: ASTId,
+        binding: ASTId,
+    },
     Builtin(Builtin),
     Tuple(Vec<ASTId>),
     Union {
@@ -78,6 +82,14 @@ enum ConstraintKind {
         from: TypeId,
         to: TypeId,
     },
+    Bind {
+        exports: Vec<(ASTId, TypeId)>,
+        outer_bindings: Vec<(ASTId, TypeId)>,
+        rhs_constraints: Vec<Constraint>,
+    },
+    Instantiate {
+        binding: ASTId,
+    },
 }
 
 #[derive(Debug)]
@@ -88,6 +100,7 @@ struct Constraint {
 
 #[derive(Debug, Clone)]
 enum TypeNode {
+    Scalar(TypeId),
     Tuple(Vec<TypeId>),
     Union {
         payload: TypeId,
@@ -100,10 +113,51 @@ enum TypeNode {
     },
 }
 
+impl TypeNode {
+    fn children(&self) -> Vec<TypeId> {
+        match self {
+            Self::Scalar(_) => Vec::new(),
+            Self::Tuple(items) => items.clone(),
+            Self::Union { payload, .. } => vec![*payload],
+            Self::Arrow { from, to } => vec![*from, *to],
+        }
+    }
+
+    fn remap(&self, mut ty: impl FnMut(TypeId) -> TypeId) -> Self {
+        match self {
+            Self::Scalar(id) => Self::Scalar(*id),
+            Self::Tuple(items) => Self::Tuple(items.iter().copied().map(ty).collect()),
+            Self::Union {
+                payload,
+                index,
+                len,
+            } => Self::Union {
+                payload: ty(*payload),
+                index: *index,
+                len: *len,
+            },
+            Self::Arrow { from, to } => Self::Arrow {
+                from: ty(*from),
+                to: ty(*to),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TypeScheme {
+    root: TypeId,
+    // The solved structure is detached from the unifier so each use can copy it.
+    local: HashMap<TypeId, Option<TypeNode>>,
+    shared: HashSet<TypeId>,
+}
+
 #[derive(Debug, Default)]
 struct Unifier {
     head: UnionFind<TypeId, TypeNode>,
     solver: Solver,
+    schemes: HashMap<ASTId, TypeScheme>,
+    next_typeid: usize,
 }
 
 #[derive(Debug, Default)]
@@ -115,6 +169,7 @@ impl ConflictSolver<TypeNode> for Solver {
     type Error = (TypeNode, TypeNode);
     fn solve(&mut self, a: TypeNode, b: TypeNode) -> Result<TypeNode, Self::Error> {
         match (a.clone(), b) {
+            (TypeNode::Scalar(a), TypeNode::Scalar(b)) if a == b => {}
             (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => {
                 for (a, b) in a.into_iter().zip(b) {
                     self.constraints.push(Constraint {
@@ -166,40 +221,57 @@ impl ConflictSolver<TypeNode> for Solver {
 }
 
 impl Unifier {
-    fn push_constraint(&mut self, constraint: Constraint) {
-        self.solver.constraints.push(constraint);
+    fn new_type(&mut self) -> TypeId {
+        let id = TypeId::Var(self.next_typeid);
+        self.next_typeid += 1;
+        id
     }
 
-    fn tree(&mut self, id: TypeId) -> TypeTree {
-        match self.head.get_head(&id).cloned() {
-            Some(node) => self.tree_from_node(node),
-            None => TypeTree::Leaf(id),
+    fn tree(&mut self, id: TypeId, visiting: &mut HashSet<TypeId>) -> TypeTree {
+        let id = self.head.find(&id);
+        if !visiting.insert(id) {
+            return TypeTree::Leaf(id);
         }
+        let tree = match self.head.get_head(&id).cloned() {
+            Some(node) => self.tree_from_node(node, visiting),
+            None => TypeTree::Leaf(id),
+        };
+        visiting.remove(&id);
+        tree
     }
 
-    fn tree_from_node(&mut self, node: TypeNode) -> TypeTree {
+    fn tree_from_node(&mut self, node: TypeNode, visiting: &mut HashSet<TypeId>) -> TypeTree {
         match node {
-            TypeNode::Tuple(type_ids) => {
-                TypeTree::Tuple(type_ids.into_iter().map(|id| self.tree(id)).collect())
-            }
+            TypeNode::Scalar(id) => TypeTree::Leaf(id),
+            TypeNode::Tuple(type_ids) => TypeTree::Tuple(
+                type_ids
+                    .into_iter()
+                    .map(|id| self.tree(id, visiting))
+                    .collect(),
+            ),
             TypeNode::Union {
                 payload,
                 index,
                 len,
             } => TypeTree::Union {
-                payload: Box::new(self.tree(payload)),
+                payload: Box::new(self.tree(payload, visiting)),
                 index,
                 len,
             },
             TypeNode::Arrow { from, to } => TypeTree::Arrow {
-                from: Box::new(self.tree(from)),
-                to: Box::new(self.tree(to)),
+                from: Box::new(self.tree(from, visiting)),
+                to: Box::new(self.tree(to, visiting)),
             },
         }
     }
 
     fn map_err(&mut self) -> impl FnMut((TypeNode, TypeNode)) -> CompileError {
-        |(a, b)| CompileError::MismatchedType(self.tree_from_node(a), self.tree_from_node(b))
+        |(a, b)| {
+            CompileError::MismatchedType(
+                self.tree_from_node(a, &mut HashSet::new()),
+                self.tree_from_node(b, &mut HashSet::new()),
+            )
+        }
     }
 
     fn unify(&mut self, constraint: Constraint) -> Result<(), CompileError> {
@@ -241,7 +313,7 @@ impl Unifier {
                     &mut self.solver,
                 )
                 .map_err(self.map_err())?,
-            call @ ConstraintKind::Call { callee, argument } => self
+            ConstraintKind::Call { callee, argument } => self
                 .head
                 .set_head(
                     &callee,
@@ -252,11 +324,35 @@ impl Unifier {
                     &mut self.solver,
                 )
                 .map_err(self.map_err())?,
+            ConstraintKind::Bind {
+                exports,
+                outer_bindings,
+                rhs_constraints,
+            } => {
+                self.solve_constraints(rhs_constraints)?;
+                let environment = self.environment_types(outer_bindings);
+                for (binding, ty) in exports {
+                    let scheme = self.generalize(ty, &environment);
+                    self.schemes.insert(binding, scheme);
+                }
+                self.unify(Constraint {
+                    object: constraint.object,
+                    kind: ConstraintKind::Eq(TypeId::Unit),
+                })?;
+            }
+            ConstraintKind::Instantiate { binding } => {
+                self.instantiate(binding, constraint.object)?;
+            }
         }
         Ok(())
     }
 
-    fn unify_all(&mut self) -> Result<(), CompileError> {
+    fn unify_all(&mut self, constraints: Vec<Constraint>) -> Result<(), CompileError> {
+        for id in [TypeId::Int, TypeId::Float] {
+            self.head
+                .set_head(&id, TypeNode::Scalar(id), &mut self.solver)
+                .map_err(self.map_err())?;
+        }
         self.unify(Constraint {
             object: TypeId::Never,
             kind: ConstraintKind::Union {
@@ -264,17 +360,98 @@ impl Unifier {
                 index: 0,
                 len: 0,
             },
-        })
-        .unwrap();
+        })?;
         self.unify(Constraint {
             object: TypeId::Unit,
             kind: ConstraintKind::Tuple(Vec::new()),
-        })
-        .unwrap();
-        while let Some(constraint) = self.solver.constraints.pop() {
-            self.unify(constraint)?
+        })?;
+        self.solve_constraints(constraints)
+    }
+
+    fn solve_constraints(&mut self, constraints: Vec<Constraint>) -> Result<(), CompileError> {
+        // Lowering emits definitions before their uses. Finish each equality's
+        // child equations before moving on to the next scoped constraint.
+        for constraint in constraints {
+            self.unify(constraint)?;
+            while let Some(equality) = self.solver.constraints.pop() {
+                self.unify(equality)?;
+            }
         }
         Ok(())
+    }
+
+    fn environment_types(&mut self, bindings: Vec<(ASTId, TypeId)>) -> HashSet<TypeId> {
+        let mut pending = Vec::new();
+        for (binding, ty) in bindings {
+            match self.schemes.get(&binding) {
+                Some(scheme) => pending.extend(scheme.shared.iter().copied()),
+                None => pending.push(ty),
+            }
+        }
+        let mut environment = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            let ty = self.head.find(&ty);
+            if environment.insert(ty)
+                && let Some(node) = self.head.get_head(&ty)
+            {
+                pending.extend(node.children());
+            }
+        }
+        environment
+    }
+
+    fn generalize(&mut self, ty: TypeId, environment: &HashSet<TypeId>) -> TypeScheme {
+        let root = self.head.find(&ty);
+        let mut scheme = TypeScheme {
+            root,
+            local: HashMap::new(),
+            shared: HashSet::new(),
+        };
+        let mut pending = vec![root];
+        while let Some(ty) = pending.pop() {
+            if environment.contains(&ty) {
+                scheme.shared.insert(ty);
+            } else if let std::collections::hash_map::Entry::Vacant(entry) = scheme.local.entry(ty)
+            {
+                let node = self
+                    .head
+                    .get_head(&ty)
+                    .cloned()
+                    .map(|node| node.remap(|child| self.head.find(&child)));
+                if let Some(node) = &node {
+                    pending.extend(node.children());
+                }
+                entry.insert(node);
+            }
+        }
+        scheme
+    }
+
+    fn instantiate(&mut self, binding: ASTId, target: TypeId) -> Result<(), CompileError> {
+        let scheme = &self.schemes[&binding];
+        // Allocate the entire instance before linking children, including cycles.
+        let fresh: HashMap<_, _> = scheme
+            .local
+            .keys()
+            .map(|&id| {
+                let instance = TypeId::Var(self.next_typeid);
+                self.next_typeid += 1;
+                (id, instance)
+            })
+            .collect();
+        let instance = |id| fresh.get(&id).copied().unwrap_or(id);
+        let root = instance(scheme.root);
+        for (&id, node) in &scheme.local {
+            if let Some(node) = node {
+                self.head
+                    .set_head(&instance(id), node.remap(instance), &mut self.solver)
+                    .expect("a fresh instance node has no existing type");
+            }
+        }
+        self.unify(Constraint {
+            object: target,
+            kind: ConstraintKind::Eq(root),
+        })
     }
 }
 
@@ -282,8 +459,9 @@ impl Unifier {
 pub(super) struct LoweredASTManager {
     nodes: Vec<LoweredAST>,
     unifier: Unifier,
+    const_constraints: Vec<Constraint>,
     const_types: HashMap<TypeTree, TypeId>,
-    next_typeid: usize,
+    generalized_bindings: HashSet<ASTId>,
     root: ASTId,
 }
 
@@ -305,12 +483,15 @@ pub enum TypeTree {
 impl LoweredASTManager {
     pub(super) fn lower(code: AST) -> Result<Self, CompileError> {
         let mut this = Self::default();
-        this.root = this.lower_inner(code, &mut Scope::default())?;
-        this.unifier.unify_all()?;
+        let mut constraints = Vec::new();
+        this.root = this.lower_inner(code, &mut Scope::default(), &mut constraints)?;
+        this.const_constraints.append(&mut constraints);
+        this.unifier
+            .unify_all(std::mem::take(&mut this.const_constraints))?;
         Ok(this)
     }
 
-    fn new_node(&mut self, kind: LoweredASTKind) -> ASTId {
+    fn new_node(&mut self, kind: LoweredASTKind, constraints: &mut Vec<Constraint>) -> ASTId {
         let id = ASTId(self.nodes.len());
         let ty = self.new_type();
         self.nodes.push(LoweredAST {
@@ -335,7 +516,16 @@ impl LoweredASTManager {
                 _ => unreachable!("never constructed"),
             },
             LoweredASTKind::Parameter => return id,
-            LoweredASTKind::FakeParameter { origin } => ConstraintKind::Eq(self.get_type(*origin)),
+            LoweredASTKind::FakeParameter { origin } => {
+                if self.generalized_bindings.contains(origin) {
+                    // A capture stores the closure. Its references instantiate the scheme.
+                    return id;
+                }
+                ConstraintKind::Eq(self.get_type(*origin))
+            }
+            LoweredASTKind::Reference { binding, .. } => {
+                ConstraintKind::Instantiate { binding: *binding }
+            }
             LoweredASTKind::Builtin(builtin) => match *builtin {
                 Builtin::Add | Builtin::Mul | Builtin::Sub | Builtin::Dev => {
                     ConstraintKind::Arrow {
@@ -359,15 +549,9 @@ impl LoweredASTManager {
                 index: *index,
                 len: *len,
             },
-            LoweredASTKind::Bind { pattern, value } => {
-                self.unifier.push_constraint(Constraint {
-                    object: self.get_type(*pattern),
-                    kind: ConstraintKind::Eq(self.get_type(*value)),
-                });
-                ConstraintKind::Eq(TypeId::Unit)
-            }
+            LoweredASTKind::Bind { .. } => return id,
         };
-        self.unifier.push_constraint(Constraint {
+        constraints.push(Constraint {
             object: ty,
             kind: ck,
         });
@@ -375,9 +559,7 @@ impl LoweredASTManager {
     }
 
     fn new_type(&mut self) -> TypeId {
-        let id = TypeId::Var(self.next_typeid);
-        self.next_typeid += 1;
-        id
+        self.unifier.new_type()
     }
 
     fn new_const_type(&mut self, ty: TypeTree) -> TypeId {
@@ -390,7 +572,7 @@ impl LoweredASTManager {
                 let ty = self.new_type();
                 let from = self.new_const_type(*from);
                 let to = self.new_const_type(*to);
-                self.unifier.push_constraint(Constraint {
+                self.const_constraints.push(Constraint {
                     object: ty,
                     kind: ConstraintKind::Arrow { from, to },
                 });
@@ -402,7 +584,7 @@ impl LoweredASTManager {
                 for tt in type_trees {
                     v.push(self.new_const_type(tt));
                 }
-                self.unifier.push_constraint(Constraint {
+                self.const_constraints.push(Constraint {
                     object: ty,
                     kind: ConstraintKind::Tuple(v),
                 });
@@ -415,7 +597,7 @@ impl LoweredASTManager {
             } => {
                 let ty = self.new_type();
                 let payload = self.new_const_type(*payload);
-                self.unifier.push_constraint(Constraint {
+                self.const_constraints.push(Constraint {
                     object: ty,
                     kind: ConstraintKind::Union {
                         payload,
@@ -443,15 +625,28 @@ impl LoweredASTManager {
         self.root
     }
 
-    fn lower_inner(&mut self, ast: AST, scope: &mut Scope) -> Result<ASTId, CompileError> {
+    fn lower_inner(
+        &mut self,
+        ast: AST,
+        scope: &mut Scope,
+        constraints: &mut Vec<Constraint>,
+    ) -> Result<ASTId, CompileError> {
         let kind = match ast.value {
-            ASTKind::Call { left, right } => return self.resolve_call(*left, *right, scope),
+            ASTKind::Call { left, right } => {
+                return self.resolve_call(*left, *right, scope, constraints);
+            }
             ASTKind::Const(value) => match value {
                 Const::Int(value) => LoweredASTKind::Literal(Literal::Int(value)),
                 Const::Float(value) => LoweredASTKind::Literal(Literal::Float(value)),
                 Const::Str(_) => todo!(),
                 Const::Name(name) => match scope.bindings.get(&name) {
-                    Some(&addr) => return Ok(scope.read(addr, self)),
+                    Some(&binding) => {
+                        let slot = scope.read(binding, self, constraints);
+                        if !self.generalized_bindings.contains(&binding) {
+                            return Ok(slot);
+                        }
+                        LoweredASTKind::Reference { slot, binding }
+                    }
                     None => LoweredASTKind::Builtin(
                         builtin_operation(&name).ok_or(CompileError::NameNotBound(name))?,
                     ),
@@ -460,16 +655,16 @@ impl LoweredASTManager {
             ASTKind::Tuple(items) => LoweredASTKind::Tuple(
                 items
                     .into_iter()
-                    .map(|item| self.lower_inner(item, scope))
+                    .map(|item| self.lower_inner(item, scope, constraints))
                     .collect::<Result<_, _>>()?,
             ),
             ASTKind::Union { value, index, len } => LoweredASTKind::Union {
-                value: self.lower_inner(*value, scope)?,
+                value: self.lower_inner(*value, scope, constraints)?,
                 index,
                 len,
             },
         };
-        Ok(self.new_node(kind))
+        Ok(self.new_node(kind, constraints))
     }
 
     fn resolve_call(
@@ -477,25 +672,26 @@ impl LoweredASTManager {
         callee: AST,
         argument: AST,
         scope: &mut Scope,
+        constraints: &mut Vec<Constraint>,
     ) -> Result<ASTId, CompileError> {
         if let ASTKind::Const(Const::Name(name)) = &callee.value {
             match name.as_str() {
                 "$" => return Err(CompileError::PatternError),
                 "->" => {
                     let [parameter, body] = pattern_and_value(argument)?;
-                    return self.resolve_transform(parameter, body, scope);
+                    return self.resolve_transform(parameter, body, scope, constraints);
                 }
                 "=" => {
                     let [pattern, value] = pattern_and_value(argument)?;
-                    return self.resolve_bind(pattern, value, scope);
+                    return self.resolve_bind(pattern, value, scope, constraints);
                 }
                 _ => {}
             }
         }
 
-        let argument = self.lower_inner(argument, scope)?;
-        let callee = self.lower_inner(callee, scope)?;
-        Ok(self.new_node(LoweredASTKind::Call { callee, argument }))
+        let argument = self.lower_inner(argument, scope, constraints)?;
+        let callee = self.lower_inner(callee, scope, constraints)?;
+        Ok(self.new_node(LoweredASTKind::Call { callee, argument }, constraints))
     }
 
     fn resolve_transform(
@@ -503,18 +699,22 @@ impl LoweredASTManager {
         parameter: AST,
         body: AST,
         scope: &mut Scope,
+        constraints: &mut Vec<Constraint>,
     ) -> Result<ASTId, CompileError> {
         let mut local = scope.child();
-        let parameter = self.resolve_pattern(parameter, &mut local.bindings)?;
-        let body = self.lower_inner(body, &mut local)?;
+        let parameter = self.resolve_pattern(parameter, &mut local.bindings, constraints)?;
+        let body = self.lower_inner(body, &mut local, constraints)?;
         for capture in local.captures.values_mut() {
-            capture.origin = scope.read(capture.origin, self)
+            capture.origin = scope.read(capture.origin, self, constraints);
         }
-        Ok(self.new_node(LoweredASTKind::Transform {
-            parameter,
-            body,
-            captures: local.captures.into_values().collect(),
-        }))
+        Ok(self.new_node(
+            LoweredASTKind::Transform {
+                parameter,
+                body,
+                captures: local.captures.into_values().collect(),
+            },
+            constraints,
+        ))
     }
 
     fn resolve_bind(
@@ -522,35 +722,61 @@ impl LoweredASTManager {
         pattern: AST,
         value: AST,
         scope: &mut Scope,
+        constraints: &mut Vec<Constraint>,
     ) -> Result<ASTId, CompileError> {
+        let outer_bindings = scope
+            .bindings
+            .values()
+            .map(|&id| (id, self.get_type(id)))
+            .collect();
         let mut bindings = HashMap::new();
-        let pattern = self.resolve_pattern(pattern, &mut bindings)?;
+        let mut rhs_constraints = Vec::new();
+        let pattern = self.resolve_pattern(pattern, &mut bindings, &mut rhs_constraints)?;
         // A new name can refer to itself. A shadowing RHS still sees the old name.
         for (name, &id) in &bindings {
             if builtin_operation(name).is_none() {
                 scope.bindings.entry(name.clone()).or_insert(id);
             }
         }
-        let value = self.lower_inner(value, scope)?;
+        let value = self.lower_inner(value, scope, &mut rhs_constraints)?;
+        rhs_constraints.push(Constraint {
+            object: self.get_type(pattern),
+            kind: ConstraintKind::Eq(self.get_type(value)),
+        });
+        let exports = bindings
+            .values()
+            .map(|&id| (id, self.get_type(id)))
+            .collect();
+        self.generalized_bindings.extend(bindings.values().copied());
         scope.bindings.extend(bindings);
-        Ok(self.new_node(LoweredASTKind::Bind { pattern, value }))
+        let id = self.new_node(LoweredASTKind::Bind { pattern, value }, constraints);
+        constraints.push(Constraint {
+            object: self.get_type(id),
+            kind: ConstraintKind::Bind {
+                exports,
+                outer_bindings,
+                rhs_constraints,
+            },
+        });
+        Ok(id)
     }
 
     fn resolve_pattern(
         &mut self,
         pattern: AST,
         bindings: &mut HashMap<String, ASTId>,
+        constraints: &mut Vec<Constraint>,
     ) -> Result<ASTId, CompileError> {
         Ok(match pattern.value {
             ASTKind::Tuple(items) => {
                 let ids = items
                     .into_iter()
-                    .map(|item| self.resolve_pattern(item, bindings))
+                    .map(|item| self.resolve_pattern(item, bindings, constraints))
                     .collect::<Result<Vec<ASTId>, _>>()?;
-                self.new_node(LoweredASTKind::Tuple(ids))
+                self.new_node(LoweredASTKind::Tuple(ids), constraints)
             }
             ASTKind::Const(Const::Name(name)) => {
-                let id = self.new_node(LoweredASTKind::Parameter);
+                let id = self.new_node(LoweredASTKind::Parameter, constraints);
                 bindings.insert(name, id);
                 id
             }
@@ -575,7 +801,12 @@ impl Scope {
         }
     }
 
-    fn read(&mut self, id: ASTId, manager: &mut LoweredASTManager) -> ASTId {
+    fn read(
+        &mut self,
+        id: ASTId,
+        manager: &mut LoweredASTManager,
+        constraints: &mut Vec<Constraint>,
+    ) -> ASTId {
         if !self.outer_vars.contains(&id) {
             return id;
         }
@@ -583,7 +814,8 @@ impl Scope {
             return capture.fake_parameter;
         }
 
-        let fake_parameter = manager.new_node(LoweredASTKind::FakeParameter { origin: id });
+        let fake_parameter =
+            manager.new_node(LoweredASTKind::FakeParameter { origin: id }, constraints);
         self.captures.insert(
             id,
             Capture {
@@ -599,5 +831,28 @@ fn pattern_and_value(argument: AST) -> Result<[AST; 2], CompileError> {
     match argument.value {
         ASTKind::Tuple(items) if items.len() == 2 => Ok(items.try_into().unwrap()),
         received => Err(CompileError::UnexpectType { received }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompileError, LoweredASTManager};
+    use crate::{lexer, parser};
+
+    #[test]
+    fn captured_polymorphic_binding_is_instantiated_at_each_reference() {
+        let source = "id = x -> x, use = () -> (id 1, id 1.25), use()";
+        let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
+        LoweredASTManager::lower(ast).unwrap();
+    }
+
+    #[test]
+    fn a_binding_cannot_generalize_the_type_of_its_captured_parameter() {
+        let source = "outer = x -> (get = () -> x, get() + 1, get()(2)), outer 10";
+        let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
+        assert!(matches!(
+            LoweredASTManager::lower(ast),
+            Err(CompileError::MismatchedType(..))
+        ));
     }
 }

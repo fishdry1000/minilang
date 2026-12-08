@@ -219,6 +219,10 @@ impl Compiler {
                 let addr = self.get_addr(ast.id);
                 self.load(function, addr);
             }
+            LoweredASTKind::Reference { slot, .. } => {
+                let addr = self.get_addr(slot);
+                self.load(function, addr);
+            }
             LoweredASTKind::Builtin(builtin) => {
                 let builtin = self.builtin_function(builtin).unwrap();
                 self.emit_func(function, builtin, &[]);
