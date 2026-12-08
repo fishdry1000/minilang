@@ -58,6 +58,22 @@ pub enum TypeId {
     Never,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TypePredicate {
+    name: &'static str,
+    instances: &'static [TypeId],
+}
+
+const PRINTABLE: TypePredicate = TypePredicate {
+    name: "Printable",
+    instances: &[TypeId::Int, TypeId::Float],
+};
+
+const NUMERIC: TypePredicate = TypePredicate {
+    name: "Numeric",
+    instances: &[TypeId::Int, TypeId::Float],
+};
+
 #[derive(Debug, PartialEq, Clone)]
 pub(super) struct LoweredAST {
     pub(super) id: ASTId,
@@ -68,6 +84,7 @@ pub(super) struct LoweredAST {
 #[derive(Debug)]
 enum ConstraintKind {
     Eq(TypeId),
+    Requires(&'static TypePredicate),
     Tuple(Vec<TypeId>),
     Union {
         payload: TypeId,
@@ -99,8 +116,10 @@ struct Constraint {
 }
 
 #[derive(Debug, Clone)]
-enum TypeNode {
+pub(super) enum TypeNode {
     Scalar(TypeId),
+    // Each instance of a type scheme gets its own copy of these requirements.
+    Restricted(Vec<&'static TypePredicate>),
     Tuple(Vec<TypeId>),
     Union {
         payload: TypeId,
@@ -114,9 +133,9 @@ enum TypeNode {
 }
 
 impl TypeNode {
-    fn children(&self) -> Vec<TypeId> {
+    pub(super) fn children(&self) -> Vec<TypeId> {
         match self {
-            Self::Scalar(_) => Vec::new(),
+            Self::Scalar(_) | Self::Restricted(_) => Vec::new(),
             Self::Tuple(items) => items.clone(),
             Self::Union { payload, .. } => vec![*payload],
             Self::Arrow { from, to } => vec![*from, *to],
@@ -126,6 +145,7 @@ impl TypeNode {
     fn remap(&self, mut ty: impl FnMut(TypeId) -> TypeId) -> Self {
         match self {
             Self::Scalar(id) => Self::Scalar(*id),
+            Self::Restricted(predicates) => Self::Restricted(predicates.clone()),
             Self::Tuple(items) => Self::Tuple(items.iter().copied().map(ty).collect()),
             Self::Union {
                 payload,
@@ -169,6 +189,29 @@ impl ConflictSolver<TypeNode> for Solver {
     type Error = (TypeNode, TypeNode);
     fn solve(&mut self, a: TypeNode, b: TypeNode) -> Result<TypeNode, Self::Error> {
         match (a.clone(), b) {
+            (TypeNode::Restricted(mut left), TypeNode::Restricted(right)) => {
+                for predicate in &right {
+                    if !left.contains(predicate) {
+                        left.push(predicate);
+                    }
+                }
+                let compatible = left[0].instances.iter().any(|ty| {
+                    left.iter()
+                        .all(|predicate| predicate.instances.contains(ty))
+                });
+                if compatible {
+                    return Ok(TypeNode::Restricted(left));
+                }
+                return Err((a, TypeNode::Restricted(right)));
+            }
+            (TypeNode::Restricted(predicates), TypeNode::Scalar(id))
+            | (TypeNode::Scalar(id), TypeNode::Restricted(predicates))
+                if predicates
+                    .iter()
+                    .all(|predicate| predicate.instances.contains(&id)) =>
+            {
+                return Ok(TypeNode::Scalar(id));
+            }
             (TypeNode::Scalar(a), TypeNode::Scalar(b)) if a == b => {}
             (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => {
                 for (a, b) in a.into_iter().zip(b) {
@@ -243,6 +286,9 @@ impl Unifier {
     fn tree_from_node(&mut self, node: TypeNode, visiting: &mut HashSet<TypeId>) -> TypeTree {
         match node {
             TypeNode::Scalar(id) => TypeTree::Leaf(id),
+            TypeNode::Restricted(predicates) => {
+                TypeTree::Restricted(predicates.iter().map(|predicate| predicate.name).collect())
+            }
             TypeNode::Tuple(type_ids) => TypeTree::Tuple(
                 type_ids
                     .into_iter()
@@ -267,10 +313,15 @@ impl Unifier {
 
     fn map_err(&mut self) -> impl FnMut((TypeNode, TypeNode)) -> CompileError {
         |(a, b)| {
-            CompileError::MismatchedType(
-                self.tree_from_node(a, &mut HashSet::new()),
-                self.tree_from_node(b, &mut HashSet::new()),
-            )
+            let has_predicates =
+                matches!(a, TypeNode::Restricted(_)) || matches!(b, TypeNode::Restricted(_));
+            let left = self.tree_from_node(a, &mut HashSet::new());
+            let right = self.tree_from_node(b, &mut HashSet::new());
+            if has_predicates {
+                CompileError::UnsatisfiedTypePredicates(left, right)
+            } else {
+                CompileError::MismatchedType(left, right)
+            }
         }
     }
 
@@ -281,6 +332,14 @@ impl Unifier {
                     .union(&constraint.object, &type_id, &mut self.solver)
                     .map_err(self.map_err())?;
             }
+            ConstraintKind::Requires(predicate) => self
+                .head
+                .set_head(
+                    &constraint.object,
+                    TypeNode::Restricted(vec![predicate]),
+                    &mut self.solver,
+                )
+                .map_err(self.map_err())?,
             ConstraintKind::Tuple(type_ids) => self
                 .head
                 .set_head(
@@ -459,8 +518,6 @@ impl Unifier {
 pub(super) struct LoweredASTManager {
     nodes: Vec<LoweredAST>,
     unifier: Unifier,
-    const_constraints: Vec<Constraint>,
-    const_types: HashMap<TypeTree, TypeId>,
     generalized_bindings: HashSet<ASTId>,
     root: ASTId,
 }
@@ -468,6 +525,7 @@ pub(super) struct LoweredASTManager {
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub enum TypeTree {
     Leaf(TypeId),
+    Restricted(Vec<&'static str>),
     Arrow {
         from: Box<Self>,
         to: Box<Self>,
@@ -485,9 +543,7 @@ impl LoweredASTManager {
         let mut this = Self::default();
         let mut constraints = Vec::new();
         this.root = this.lower_inner(code, &mut Scope::default(), &mut constraints)?;
-        this.const_constraints.append(&mut constraints);
-        this.unifier
-            .unify_all(std::mem::take(&mut this.const_constraints))?;
+        this.unifier.unify_all(constraints)?;
         Ok(this)
     }
 
@@ -527,19 +583,33 @@ impl LoweredASTManager {
                 ConstraintKind::Instantiate { binding: *binding }
             }
             LoweredASTKind::Builtin(builtin) => match *builtin {
-                Builtin::Add | Builtin::Mul | Builtin::Sub | Builtin::Dev => {
+                Builtin::Arithmetic(_) => {
+                    let operand = self.new_type();
+                    let pair = self.new_type();
+                    constraints.push(Constraint {
+                        object: operand,
+                        kind: ConstraintKind::Requires(&NUMERIC),
+                    });
+                    constraints.push(Constraint {
+                        object: pair,
+                        kind: ConstraintKind::Tuple(vec![operand, operand]),
+                    });
                     ConstraintKind::Arrow {
-                        from: self.new_const_type(TypeTree::Tuple(vec![
-                            TypeTree::Leaf(TypeId::Int),
-                            TypeTree::Leaf(TypeId::Int),
-                        ])),
-                        to: TypeId::Int,
+                        from: pair,
+                        to: operand,
                     }
                 }
-                Builtin::Print => ConstraintKind::Arrow {
-                    from: self.new_type(),
-                    to: TypeId::Unit,
-                },
+                Builtin::Print => {
+                    let argument = self.new_type();
+                    constraints.push(Constraint {
+                        object: argument,
+                        kind: ConstraintKind::Requires(&PRINTABLE),
+                    });
+                    ConstraintKind::Arrow {
+                        from: argument,
+                        to: TypeId::Unit,
+                    }
+                }
             },
             LoweredASTKind::Tuple(items) => {
                 ConstraintKind::Tuple(items.iter().map(|i| self.get_type(*i)).collect())
@@ -562,58 +632,13 @@ impl LoweredASTManager {
         self.unifier.new_type()
     }
 
-    fn new_const_type(&mut self, ty: TypeTree) -> TypeId {
-        if let Some(id) = self.const_types.get(&ty) {
-            return *id;
-        }
-        let tid = match ty.clone() {
-            TypeTree::Leaf(type_id) => return type_id,
-            TypeTree::Arrow { from, to } => {
-                let ty = self.new_type();
-                let from = self.new_const_type(*from);
-                let to = self.new_const_type(*to);
-                self.const_constraints.push(Constraint {
-                    object: ty,
-                    kind: ConstraintKind::Arrow { from, to },
-                });
-                ty
-            }
-            TypeTree::Tuple(type_trees) => {
-                let ty = self.new_type();
-                let mut v = Vec::new();
-                for tt in type_trees {
-                    v.push(self.new_const_type(tt));
-                }
-                self.const_constraints.push(Constraint {
-                    object: ty,
-                    kind: ConstraintKind::Tuple(v),
-                });
-                ty
-            }
-            TypeTree::Union {
-                payload,
-                index,
-                len,
-            } => {
-                let ty = self.new_type();
-                let payload = self.new_const_type(*payload);
-                self.const_constraints.push(Constraint {
-                    object: ty,
-                    kind: ConstraintKind::Union {
-                        payload,
-                        index,
-                        len,
-                    },
-                });
-                ty
-            }
-        };
-        self.const_types.insert(ty, tid);
-        tid
-    }
-
     pub(super) fn get_type(&self, ast_id: ASTId) -> TypeId {
         self.get_node(ast_id).ty
+    }
+
+    pub(super) fn resolved_type(&mut self, id: TypeId) -> (TypeId, Option<TypeNode>) {
+        let root = self.unifier.head.find(&id);
+        (root, self.unifier.head.get_head(&root).cloned())
     }
 
     pub(super) fn get_node(&self, ast_id: ASTId) -> LoweredAST {
@@ -836,7 +861,10 @@ fn pattern_and_value(argument: AST) -> Result<[AST; 2], CompileError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompileError, LoweredASTManager};
+    use super::{
+        CompileError, Constraint, ConstraintKind, LoweredASTManager, PRINTABLE, TypeId,
+        TypePredicate, Unifier,
+    };
     use crate::{lexer, parser};
 
     #[test]
@@ -853,6 +881,60 @@ mod tests {
         assert!(matches!(
             LoweredASTManager::lower(ast),
             Err(CompileError::MismatchedType(..))
+        ));
+    }
+
+    #[test]
+    fn print_restrictions_survive_instantiation() {
+        let source = "show = x -> print x, show (1, 2)";
+        let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
+        assert!(matches!(
+            LoweredASTManager::lower(ast),
+            Err(CompileError::UnsatisfiedTypePredicates(..))
+        ));
+    }
+
+    #[test]
+    fn arithmetic_requires_operands_of_the_same_numeric_type() {
+        let source = "add = (x, y) -> x + y, add(1, 2.5)";
+        let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
+        assert!(matches!(
+            LoweredASTManager::lower(ast),
+            Err(CompileError::MismatchedType(..))
+        ));
+    }
+
+    #[test]
+    fn type_predicates_intersect_during_unification() {
+        const INTEGRAL: TypePredicate = TypePredicate {
+            name: "Integral",
+            instances: &[TypeId::Int],
+        };
+        const FRACTIONAL: TypePredicate = TypePredicate {
+            name: "Fractional",
+            instances: &[TypeId::Float],
+        };
+
+        let solve = |additional| {
+            let mut unifier = Unifier::default();
+            let ty = unifier.new_type();
+            let constraints = [&PRINTABLE, &INTEGRAL]
+                .into_iter()
+                .map(ConstraintKind::Requires)
+                .chain([additional])
+                .map(|kind| Constraint { object: ty, kind })
+                .collect();
+            unifier.unify_all(constraints)
+        };
+
+        solve(ConstraintKind::Eq(TypeId::Int)).unwrap();
+        assert!(matches!(
+            solve(ConstraintKind::Eq(TypeId::Float)),
+            Err(CompileError::UnsatisfiedTypePredicates(..))
+        ));
+        assert!(matches!(
+            solve(ConstraintKind::Requires(&FRACTIONAL)),
+            Err(CompileError::UnsatisfiedTypePredicates(..))
         ));
     }
 }

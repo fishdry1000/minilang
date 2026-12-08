@@ -9,6 +9,46 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
 
 type Slot = u64;
 
+fn binary(
+    stack: &mut Vec<Slot>,
+    instruction: Code,
+    operation: impl FnOnce(Slot, Slot, Code) -> Result<Slot, VMError>,
+) -> Result<(), VMError> {
+    if stack.len() < 2 {
+        return Err(VMError::EmptyStack(instruction));
+    }
+    let rhs = stack.pop().unwrap();
+    let lhs = stack.pop().unwrap();
+    let result = operation(lhs, rhs, instruction)?;
+    stack.push(result);
+    Ok(())
+}
+
+fn integer_binary(
+    stack: &mut Vec<Slot>,
+    instruction: Code,
+    operation: impl FnOnce(i64, i64) -> Option<i64>,
+) -> Result<(), VMError> {
+    binary(stack, instruction, |lhs, rhs, instruction| {
+        if matches!(instruction, Code::Dev) && rhs == 0 {
+            return Err(VMError::IntegerDivisionByZero);
+        }
+        let result =
+            operation(lhs as i64, rhs as i64).ok_or(VMError::IntegerOverflow(instruction))?;
+        Ok(result as u64)
+    })
+}
+
+fn float_binary(
+    stack: &mut Vec<Slot>,
+    instruction: Code,
+    operation: impl FnOnce(f64, f64) -> f64,
+) -> Result<(), VMError> {
+    binary(stack, instruction, |lhs, rhs, _| {
+        Ok(operation(f64::from_bits(lhs), f64::from_bits(rhs)).to_bits())
+    })
+}
+
 fn run_inner(
     code: &ByteCode,
     function: Function,
@@ -51,29 +91,18 @@ fn run_inner(
                 println!("{num}")
             }
             Code::PrintFloat => {
-                let num = f64::from_bits(stack.pop().ok_or(VMError::EmptyStack(Code::PrintFloat))?);
+                let value = stack.pop().ok_or(VMError::EmptyStack(Code::PrintFloat))?;
+                let num = f64::from_bits(value);
                 println!("{num}")
             }
-            Code::Add => {
-                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Add))?;
-                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Add))?;
-                stack.push(lhs + rhs);
-            }
-            Code::Mul => {
-                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Mul))?;
-                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Mul))?;
-                stack.push(lhs * rhs);
-            }
-            Code::Sub => {
-                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Sub))?;
-                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Sub))?;
-                stack.push(lhs - rhs);
-            }
-            Code::Dev => {
-                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Dev))?;
-                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Dev))?;
-                stack.push(lhs / rhs);
-            }
+            Code::Add => integer_binary(stack, Code::Add, i64::checked_add)?,
+            Code::Mul => integer_binary(stack, Code::Mul, i64::checked_mul)?,
+            Code::Sub => integer_binary(stack, Code::Sub, i64::checked_sub)?,
+            Code::Dev => integer_binary(stack, Code::Dev, i64::checked_div)?,
+            Code::AddFloat => float_binary(stack, Code::AddFloat, |lhs, rhs| lhs + rhs)?,
+            Code::MulFloat => float_binary(stack, Code::MulFloat, |lhs, rhs| lhs * rhs)?,
+            Code::SubFloat => float_binary(stack, Code::SubFloat, |lhs, rhs| lhs - rhs)?,
+            Code::DivFloat => float_binary(stack, Code::DivFloat, |lhs, rhs| lhs / rhs)?,
         };
     }
     Ok(())

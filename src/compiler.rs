@@ -7,6 +7,14 @@ use crate::{error::CompileError, parser::AST};
 pub type Function = usize;
 pub type Address = usize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ArithmeticOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
 #[derive(Debug)]
 pub enum Code {
     Call,
@@ -21,6 +29,10 @@ pub enum Code {
     Mul,
     Sub,
     Dev,
+    AddFloat,
+    MulFloat,
+    SubFloat,
+    DivFloat,
 }
 
 impl fmt::Display for Code {
@@ -38,6 +50,10 @@ impl fmt::Display for Code {
             Code::Mul => write!(f, "mul"),
             Code::Sub => write!(f, "sub"),
             Code::Dev => write!(f, "dev"),
+            Code::AddFloat => write!(f, "add_float"),
+            Code::MulFloat => write!(f, "mul_float"),
+            Code::SubFloat => write!(f, "sub_float"),
+            Code::DivFloat => write!(f, "div_float"),
         }
     }
 }
@@ -89,19 +105,16 @@ impl fmt::Display for ByteCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Builtin {
     Print,
-    Add,
-    Mul,
-    Sub,
-    Dev,
+    Arithmetic(ArithmeticOp),
 }
 
 fn builtin_operation(name: &str) -> Option<Builtin> {
     Some(match name {
         "print" => Builtin::Print,
-        "+" => Builtin::Add,
-        "*" => Builtin::Mul,
-        "-" => Builtin::Sub,
-        "/" => Builtin::Dev,
+        "+" => Builtin::Arithmetic(ArithmeticOp::Add),
+        "*" => Builtin::Arithmetic(ArithmeticOp::Mul),
+        "-" => Builtin::Arithmetic(ArithmeticOp::Sub),
+        "/" => Builtin::Arithmetic(ArithmeticOp::Div),
         _ => return None,
     })
 }
@@ -113,7 +126,10 @@ struct AddressAllocator {
 const NEXT_ADDRESS: Address = 0;
 const SAVED_BASE: Address = 1;
 const CALL_ARGUMENT: Address = 2;
-const COMMON_DATA_START: Address = 3;
+const CALL_TYPE: Address = 3;
+const INT_TYPE: Address = 4;
+const FLOAT_TYPE: Address = 5;
+const COMMON_DATA_START: Address = 6;
 
 impl AddressAllocator {
     fn new_address(&mut self) -> Address {

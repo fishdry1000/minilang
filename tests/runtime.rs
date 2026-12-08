@@ -42,3 +42,19 @@ fn reentrant_calls_keep_the_callers_parameters() {
 fn recursive_tuples_can_retain_their_own_binding() {
     assert_stdout(run("examples/infinity.mini").unwrap(), "1000\n");
 }
+
+#[test]
+fn print_stays_polymorphic_as_a_function_value() {
+    assert_stdout(
+        run("tests/fixtures/polymorphic_print.mini").unwrap(),
+        "4608308318706860032\n1.25\n3.5\n4\n2.75\n99\n1.5\n7\n6.25\n8\n9\n2.5\n",
+    );
+}
+
+#[test]
+fn arithmetic_supports_integers_and_floats_through_generic_functions() {
+    assert_stdout(
+        run("tests/fixtures/polymorphic_arithmetic.mini").unwrap(),
+        "7\n-3\n12\n-2\n3.75\n-1.5\n3\n2.5\n8\n-3.5\n",
+    );
+}

@@ -48,6 +48,8 @@ pub enum CompileError {
     NotCallable(AST),
     #[error("mismatched type: {0:?}, excepted: {1:?}")]
     MismatchedType(TypeTree, TypeTree),
+    #[error("cannot satisfy type predicates: {0:?} with {1:?}")]
+    UnsatisfiedTypePredicates(TypeTree, TypeTree),
 }
 
 #[derive(Debug, Error)]
@@ -58,4 +60,8 @@ pub enum VMError {
     EmptyStack(Code),
     #[error("out of bound: {0}")]
     AddressOutOfBound(Address),
+    #[error("integer overflow in {0}")]
+    IntegerOverflow(Code),
+    #[error("integer division by zero")]
+    IntegerDivisionByZero,
 }
