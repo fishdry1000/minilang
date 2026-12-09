@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    algorithm::{ConflictSolver, UnionFind},
+    algorithm::UnionFind,
     compiler::{Builtin, Literal, builtin_operation},
     error::CompileError,
     lexer::Const,
@@ -150,69 +150,44 @@ struct TypeScheme {
 #[derive(Debug, Default)]
 struct Unifier {
     head: UnionFind<TypeId, TypeNode>,
-    solver: Solver,
     schemes: HashMap<ASTId, TypeScheme>,
     next_typeid: usize,
 }
 
-#[derive(Debug, Default)]
-struct Solver {
-    constraints: Vec<Constraint>,
-}
-
-impl ConflictSolver<TypeNode> for Solver {
-    type Error = (TypeNode, TypeNode);
-    fn solve(&mut self, a: TypeNode, b: TypeNode) -> Result<TypeNode, Self::Error> {
-        match (a.clone(), b) {
-            (TypeNode::Scalar(a), TypeNode::Scalar(b)) if a == b => {}
-            (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => {
-                for (a, b) in a.into_iter().zip(b) {
-                    self.constraints.push(Constraint {
-                        object: a,
-                        kind: ConstraintKind::Eq(b),
-                    });
-                }
-            }
-            (
-                TypeNode::Union {
-                    payload: a,
-                    index: index_a,
-                    len: len_a,
-                },
-                TypeNode::Union {
-                    payload: b,
-                    index: index_b,
-                    len: len_b,
-                },
-            ) if index_a == index_b && len_a == len_b => {
-                self.constraints.push(Constraint {
-                    object: a,
-                    kind: ConstraintKind::Eq(b),
-                });
-            }
-            (
-                TypeNode::Arrow {
-                    from: from_a,
-                    to: to_a,
-                },
-                TypeNode::Arrow {
-                    from: from_b,
-                    to: to_b,
-                },
-            ) => {
-                self.constraints.push(Constraint {
-                    object: from_a,
-                    kind: ConstraintKind::Eq(from_b),
-                });
-                self.constraints.push(Constraint {
-                    object: to_a,
-                    kind: ConstraintKind::Eq(to_b),
-                });
-            }
-            (a, b) => return Err((a, b)),
+fn solve_type_nodes(
+    a: TypeNode,
+    b: TypeNode,
+) -> Result<(TypeNode, Vec<(TypeId, TypeId)>), (TypeNode, TypeNode)> {
+    let equations = match (&a, &b) {
+        (TypeNode::Scalar(a), TypeNode::Scalar(b)) if a == b => Vec::new(),
+        (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => {
+            a.iter().copied().zip(b.iter().copied()).collect()
         }
-        Ok(a)
-    }
+        (
+            TypeNode::Union {
+                payload: a,
+                index: index_a,
+                len: len_a,
+            },
+            TypeNode::Union {
+                payload: b,
+                index: index_b,
+                len: len_b,
+            },
+        ) if index_a == index_b && len_a == len_b => vec![(*a, *b)],
+        (
+            TypeNode::Arrow {
+                from: from_a,
+                to: to_a,
+            },
+            TypeNode::Arrow {
+                from: from_b,
+                to: to_b,
+            },
+        ) => vec![(*from_a, *from_b), (*to_a, *to_b)],
+        _ => return Err((a, b)),
+    };
+    Ok((a, equations))
 }
 
 impl Unifier {
@@ -272,53 +247,46 @@ impl Unifier {
     fn unify(&mut self, constraint: Constraint) -> Result<(), CompileError> {
         match constraint.kind {
             ConstraintKind::Eq(type_id) => {
-                self.head
-                    .union(&constraint.object, &type_id, &mut self.solver)
+                let equations = self
+                    .head
+                    .union(&constraint.object, &type_id, solve_type_nodes)
                     .map_err(self.map_err())?;
+                for (object, type_id) in equations {
+                    self.unify(Constraint {
+                        object,
+                        kind: ConstraintKind::Eq(type_id),
+                    })?;
+                }
             }
-            ConstraintKind::Tuple(type_ids) => self
-                .head
-                .set_head(
-                    &constraint.object,
-                    TypeNode::Tuple(type_ids),
-                    &mut self.solver,
-                )
-                .map_err(self.map_err())?,
+            ConstraintKind::Tuple(type_ids) => {
+                self.set_head(constraint.object, TypeNode::Tuple(type_ids))?;
+            }
             ConstraintKind::Union {
                 payload,
                 index,
                 len,
-            } => self
-                .head
-                .set_head(
-                    &constraint.object,
+            } => {
+                self.set_head(
+                    constraint.object,
                     TypeNode::Union {
                         payload,
                         index,
                         len,
                     },
-                    &mut self.solver,
-                )
-                .map_err(self.map_err())?,
-            ConstraintKind::Arrow { from, to } => self
-                .head
-                .set_head(
-                    &constraint.object,
-                    TypeNode::Arrow { from, to },
-                    &mut self.solver,
-                )
-                .map_err(self.map_err())?,
-            ConstraintKind::Call { callee, argument } => self
-                .head
-                .set_head(
-                    &callee,
+                )?;
+            }
+            ConstraintKind::Arrow { from, to } => {
+                self.set_head(constraint.object, TypeNode::Arrow { from, to })?;
+            }
+            ConstraintKind::Call { callee, argument } => {
+                self.set_head(
+                    callee,
                     TypeNode::Arrow {
                         from: argument,
                         to: constraint.object,
                     },
-                    &mut self.solver,
-                )
-                .map_err(self.map_err())?,
+                )?;
+            }
             ConstraintKind::Instantiate { binding } => {
                 self.instantiate(binding, constraint.object)?;
             }
@@ -326,11 +294,23 @@ impl Unifier {
         Ok(())
     }
 
+    fn set_head(&mut self, id: TypeId, node: TypeNode) -> Result<(), CompileError> {
+        let equations = self
+            .head
+            .set_head(&id, node, solve_type_nodes)
+            .map_err(self.map_err())?;
+        for (object, type_id) in equations {
+            self.unify(Constraint {
+                object,
+                kind: ConstraintKind::Eq(type_id),
+            })?;
+        }
+        Ok(())
+    }
+
     fn initialize(&mut self) -> Result<(), CompileError> {
         for id in [TypeId::Int, TypeId::Float] {
-            self.head
-                .set_head(&id, TypeNode::Scalar(id), &mut self.solver)
-                .map_err(self.map_err())?;
+            self.set_head(id, TypeNode::Scalar(id))?;
         }
         self.unify(Constraint {
             object: TypeId::Never,
@@ -344,15 +324,6 @@ impl Unifier {
             object: TypeId::Unit,
             kind: ConstraintKind::Tuple(Vec::new()),
         })?;
-        Ok(())
-    }
-
-    fn solve(&mut self, constraint: Constraint) -> Result<(), CompileError> {
-        self.unify(constraint)?;
-        // Finish child equations before lowering continues or generalizes a binding.
-        while let Some(equality) = self.solver.constraints.pop() {
-            self.unify(equality)?;
-        }
         Ok(())
     }
 
@@ -397,12 +368,16 @@ impl Unifier {
             .collect();
         let instance = |id| fresh.get(&id).copied().unwrap_or(id);
         let root = instance(scheme.root);
-        for (&id, node) in &scheme.local {
-            if let Some(node) = node {
-                self.head
-                    .set_head(&instance(id), node.remap(instance), &mut self.solver)
-                    .expect("a fresh instance node has no existing type");
-            }
+        let nodes = scheme
+            .local
+            .iter()
+            .filter_map(|(&id, node)| {
+                node.as_ref()
+                    .map(|node| (instance(id), node.remap(instance)))
+            })
+            .collect::<Vec<_>>();
+        for (id, node) in nodes {
+            self.set_head(id, node)?;
         }
         self.unify(Constraint {
             object: target,
@@ -502,7 +477,7 @@ impl LoweredASTManager {
             },
             LoweredASTKind::Bind { .. } => ConstraintKind::Eq(TypeId::Unit),
         };
-        self.unifier.solve(Constraint {
+        self.unifier.unify(Constraint {
             object: ty,
             kind: ck,
         })?;
@@ -524,7 +499,7 @@ impl LoweredASTManager {
                 let from = self.new_const_type(*from);
                 let to = self.new_const_type(*to);
                 self.unifier
-                    .solve(Constraint {
+                    .unify(Constraint {
                         object: ty,
                         kind: ConstraintKind::Arrow { from, to },
                     })
@@ -538,7 +513,7 @@ impl LoweredASTManager {
                     v.push(self.new_const_type(tt));
                 }
                 self.unifier
-                    .solve(Constraint {
+                    .unify(Constraint {
                         object: ty,
                         kind: ConstraintKind::Tuple(v),
                     })
@@ -553,7 +528,7 @@ impl LoweredASTManager {
                 let ty = self.new_type();
                 let payload = self.new_const_type(*payload);
                 self.unifier
-                    .solve(Constraint {
+                    .unify(Constraint {
                         object: ty,
                         kind: ConstraintKind::Union {
                             payload,
@@ -679,7 +654,7 @@ impl LoweredASTManager {
             }
         }
         let value = self.lower_inner(value, scope)?;
-        self.unifier.solve(Constraint {
+        self.unifier.unify(Constraint {
             object: self.get_type(pattern),
             kind: ConstraintKind::Eq(self.get_type(value)),
         })?;

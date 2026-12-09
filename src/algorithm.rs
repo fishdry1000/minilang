@@ -27,19 +27,19 @@ impl<T: Hash + Eq + Clone, H> UnionFind<T, H> {
         }
     }
 
-    pub fn set_head<S: ConflictSolver<H>>(
+    pub fn set_head<U: Default, E>(
         &mut self,
         e: &T,
         h: H,
-        solver: &mut S,
-    ) -> Result<(), S::Error> {
+        solve: impl Fn(H, H) -> Result<(H, U), E>,
+    ) -> Result<U, E> {
         let e = self.find(e);
-        let h = match self.heads.remove(&e) {
-            Some(old) => solver.solve(old, h)?,
-            None => h,
+        let (h, equations) = match self.heads.remove(&e) {
+            Some(old) => solve(old, h)?,
+            None => (h, U::default()),
         };
         self.heads.insert(e, h);
-        Ok(())
+        Ok(equations)
     }
 
     pub fn get_head(&mut self, e: &T) -> Option<&H> {
@@ -48,26 +48,31 @@ impl<T: Hash + Eq + Clone, H> UnionFind<T, H> {
     }
 
     /// a -> b
-    pub fn union<S: ConflictSolver<H>>(
+    pub fn union<U: Default, E>(
         &mut self,
         a: &T,
         b: &T,
-        solver: &mut S,
-    ) -> Result<T, S::Error> {
+        solve: impl Fn(H, H) -> Result<(H, U), E>,
+    ) -> Result<U, E> {
         let a = self.find(a);
         let b = self.find(b);
         if a != b {
-            let h = match (self.heads.remove(&a), self.heads.remove(&b)) {
-                (None, None) => None,
-                (None, Some(e)) | (Some(e), None) => Some(e),
-                (Some(x), Some(y)) => Some(solver.solve(x, y)?),
+            let (h, equations) = match (self.heads.remove(&a), self.heads.remove(&b)) {
+                (None, None) => (None, U::default()),
+                (None, Some(e)) | (Some(e), None) => (Some(e), U::default()),
+                (Some(x), Some(y)) => {
+                    let (h, equations) = solve(x, y)?;
+                    (Some(h), equations)
+                }
             };
             if let Some(h) = h {
                 self.heads.insert(b.clone(), h);
             };
             self.parent.insert(a, b.clone());
+            Ok(equations)
+        } else {
+            Ok(U::default())
         }
-        Ok(b)
     }
 
     pub fn eq(&mut self, a: &T, b: &T) -> bool {
@@ -75,9 +80,4 @@ impl<T: Hash + Eq + Clone, H> UnionFind<T, H> {
         let b = self.find(b);
         a == b
     }
-}
-
-pub trait ConflictSolver<T> {
-    type Error;
-    fn solve(&mut self, a: T, b: T) -> Result<T, Self::Error>;
 }
