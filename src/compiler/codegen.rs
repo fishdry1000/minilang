@@ -179,7 +179,7 @@ impl Compiler {
                     self.bind(pattern, function);
                 }
             }
-            LoweredASTKind::Parameter => {
+            LoweredASTKind::Parameter(_) => {
                 self.load(function, addr);
                 self.emit(function, Code::Store);
             }
@@ -215,7 +215,7 @@ impl Compiler {
                 self.emit_func(function, new_func, &captures);
             }
             LoweredASTKind::Literal(literal) => self.emit_const(function, literal),
-            LoweredASTKind::Parameter | LoweredASTKind::FakeParameter { .. } => {
+            LoweredASTKind::Parameter(_) | LoweredASTKind::FakeParameter { .. } => {
                 let addr = self.get_addr(ast.id);
                 self.load(function, addr);
             }
@@ -264,7 +264,7 @@ impl Compiler {
                     self.initialize_bindings(item, function);
                 }
             }
-            LoweredASTKind::Parameter => {
+            LoweredASTKind::Parameter(_) => {
                 let addr = self.get_addr(pattern.id);
                 self.load(function, NEXT_ADDRESS);
                 self.advance_heap(function, 1);
