@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::{
-    algorithm::UnionFind,
+    algorithm::{StackedStruct, UnionMap},
     compiler::{Builtin, Literal, builtin_operation},
     error::CompileError,
     lexer::Const,
@@ -20,7 +20,7 @@ pub(super) enum LoweredASTKind {
         captures: Vec<Capture>,
     },
     Literal(Literal),
-    Parameter(TypeScheme),
+    Parameter(Option<TypeScheme>),
     FakeParameter {
         origin: ASTId,
     },
@@ -142,37 +142,25 @@ impl TypeNode {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TypeScheme {
     root: TypeId,
-    // The solved structure is detached from the unifier so each use can copy it.
-    local: HashMap<TypeId, Option<TypeNode>>,
-    shared: HashSet<TypeId>,
+    // Each use copies the local graph and keeps its references to outer types.
+    local_types: HashMap<TypeId, Option<TypeNode>>,
+    outer_types: HashSet<TypeId>,
 }
 
 impl TypeScheme {
-    fn empty() -> Self {
+    fn monomorphic(root: TypeId) -> Self {
         Self {
-            root: TypeId::Never,
-            local: HashMap::new(),
-            shared: HashSet::new(),
+            root,
+            local_types: HashMap::new(),
+            outer_types: HashSet::from([root]),
         }
     }
 }
 
-#[derive(Debug)]
-enum ParentOrId<P, I> {
-    Parent(P),
-    Id(I),
-}
-
-impl<P> Default for ParentOrId<P, usize> {
-    fn default() -> Self {
-        Self::Id(0)
-    }
-}
-
 #[derive(Debug, Default)]
-struct ScopedUnifier {
-    parent: ParentOrId<Box<Self>, usize>,
-    head: UnionFind<TypeId, TypeNode>,
+struct Unifier {
+    head: UnionMap<TypeId, TypeNode>,
+    next_id: usize,
 }
 
 fn solve_type_nodes(
@@ -211,16 +199,11 @@ fn solve_type_nodes(
     Ok((a, equations))
 }
 
-impl ScopedUnifier {
+impl Unifier {
     fn new_type(&mut self) -> TypeId {
-        match &mut self.parent {
-            ParentOrId::Parent(parent) => parent.new_type(),
-            ParentOrId::Id(id) => {
-                let tid = TypeId::Var(*id);
-                *id += 1;
-                tid
-            }
-        }
+        let id = TypeId::Var(self.next_id);
+        self.next_id += 1;
+        id
     }
 
     fn tree(&mut self, id: TypeId, visiting: &mut HashSet<TypeId>) -> TypeTree {
@@ -228,9 +211,13 @@ impl ScopedUnifier {
         if !visiting.insert(id) {
             return TypeTree::Leaf(id);
         }
-        let tree = match self.head.get_head(&id).cloned() {
+        let tree = match self.head.get(&id).cloned() {
             Some(node) => self.tree_from_node(node, visiting),
-            None => TypeTree::Leaf(id),
+            None => TypeTree::Leaf(if self.head.eq(&id, &TypeId::Int) {
+                TypeId::Int
+            } else {
+                id
+            }),
         };
         visiting.remove(&id);
         tree
@@ -239,6 +226,7 @@ impl ScopedUnifier {
     fn tree_from_node(&mut self, node: TypeNode, visiting: &mut HashSet<TypeId>) -> TypeTree {
         match node {
             TypeNode::Scalar(id) => TypeTree::Leaf(id),
+            TypeNode::Tuple(type_ids) if type_ids.is_empty() => TypeTree::Leaf(TypeId::Unit),
             TypeNode::Tuple(type_ids) => TypeTree::Tuple(
                 type_ids
                     .into_iter()
@@ -323,7 +311,7 @@ impl ScopedUnifier {
     fn set_head(&mut self, id: TypeId, node: TypeNode) -> Result<(), CompileError> {
         let equations = self
             .head
-            .set_head(&id, node, solve_type_nodes)
+            .insert(&id, node, solve_type_nodes)
             .map_err(self.map_err())?;
         for (object, type_id) in equations {
             self.unify(Constraint {
@@ -357,18 +345,17 @@ impl ScopedUnifier {
         let root = self.head.find(&ty);
         let mut scheme = TypeScheme {
             root,
-            local: HashMap::new(),
-            shared: HashSet::new(),
+            local_types: HashMap::new(),
+            outer_types: HashSet::new(),
         };
         let mut pending = vec![root];
         while let Some(ty) = pending.pop() {
             if environment.contains(&ty) {
-                scheme.shared.insert(ty);
-            } else if let std::collections::hash_map::Entry::Vacant(entry) = scheme.local.entry(ty)
-            {
+                scheme.outer_types.insert(ty);
+            } else if let Entry::Vacant(entry) = scheme.local_types.entry(ty) {
                 let node = self
                     .head
-                    .get_head(&ty)
+                    .get(&ty)
                     .cloned()
                     .map(|node| node.remap(|child| self.head.find(&child)));
                 if let Some(node) = &node {
@@ -383,14 +370,13 @@ impl ScopedUnifier {
     fn instantiate(&mut self, scheme: &TypeScheme, target: TypeId) -> Result<(), CompileError> {
         // Allocate the entire instance before linking children, including cycles.
         let fresh: HashMap<_, _> = scheme
-            .local
+            .local_types
             .keys()
             .map(|&id| (id, self.new_type()))
             .collect();
         let instance = |id| fresh.get(&id).copied().unwrap_or(id);
-        let root = instance(scheme.root);
         let nodes = scheme
-            .local
+            .local_types
             .iter()
             .filter_map(|(&id, node)| {
                 node.as_ref()
@@ -402,7 +388,7 @@ impl ScopedUnifier {
         }
         self.unify(Constraint {
             object: target,
-            kind: ConstraintKind::Eq(root),
+            kind: ConstraintKind::Eq(instance(scheme.root)),
         })
     }
 }
@@ -410,7 +396,7 @@ impl ScopedUnifier {
 #[derive(Debug, Default)]
 pub(super) struct LoweredASTManager {
     nodes: Vec<LoweredAST>,
-    unifier: ScopedUnifier,
+    unifier: Unifier,
     scope: Scope,
     const_types: HashMap<TypeTree, TypeId>,
     root: ASTId,
@@ -560,14 +546,16 @@ impl LoweredASTManager {
     }
 
     fn binding_scheme(&self, binding: ASTId) -> TypeScheme {
-        match self.get_node(binding).kind {
-            LoweredASTKind::Parameter(scheme) => scheme,
+        let node = &self.nodes[binding.0];
+        match &node.kind {
+            LoweredASTKind::Parameter(Some(scheme)) => scheme.clone(),
+            LoweredASTKind::Parameter(None) => TypeScheme::monomorphic(node.ty),
             _ => unreachable!("binding are parameter nodes"),
         }
     }
 
-    pub(super) fn get_type(&self, ast_id: ASTId) -> TypeId {
-        self.get_node(ast_id).ty
+    fn get_type(&self, ast_id: ASTId) -> TypeId {
+        self.nodes[ast_id.0].ty
     }
 
     pub(super) fn get_node(&self, ast_id: ASTId) -> LoweredAST {
@@ -652,16 +640,17 @@ impl LoweredASTManager {
     }
 
     fn resolve_transform(&mut self, parameter: AST, body: AST) -> Result<ASTId, CompileError> {
-        self.scope.child();
+        self.scope.into_child();
         let (parameter, body) = {
             let mut bindings = HashMap::new();
             let parameter = self.resolve_pattern(parameter, &mut bindings)?;
             self.scope.bindings.extend(bindings);
             (parameter, self.lower_inner(body)?)
         };
-        let local = self.scope.parent();
+        let local = self.scope.into_parent();
 
         let captures = local
+            .unwrap()
             .captures
             .into_values()
             .map(|mut c| {
@@ -687,7 +676,6 @@ impl LoweredASTManager {
         }
 
         let value = self.lower_inner(value)?;
-
         self.unifier.unify(Constraint {
             object: self.get_type(pattern),
             kind: ConstraintKind::Eq(self.get_type(value)),
@@ -704,14 +692,13 @@ impl LoweredASTManager {
     ) {
         let mut pending: Vec<_> = outer_bindings
             .into_iter()
-            .map(|binding| self.binding_scheme(binding).shared)
-            .flatten()
+            .flat_map(|binding| self.binding_scheme(binding).outer_types)
             .collect();
         let mut environment = HashSet::new();
         while let Some(ty) = pending.pop() {
             let ty = self.unifier.head.find(&ty);
             if environment.insert(ty)
-                && let Some(node) = self.unifier.head.get_head(&ty)
+                && let Some(node) = self.unifier.head.get(&ty)
             {
                 pending.extend(node.children());
             }
@@ -723,7 +710,7 @@ impl LoweredASTManager {
             let LoweredASTKind::Parameter(binding_scheme) = &mut self.nodes[binding.0].kind else {
                 unreachable!("bindings are parameter nodes")
             };
-            *binding_scheme = scheme;
+            *binding_scheme = Some(scheme);
         }
     }
 
@@ -741,7 +728,7 @@ impl LoweredASTManager {
                 self.new_node(LoweredASTKind::Tuple(ids))?
             }
             ASTKind::Const(Const::Name(name)) => {
-                let id = self.new_node(LoweredASTKind::Parameter(TypeScheme::empty()))?;
+                let id = self.new_node(LoweredASTKind::Parameter(None))?;
                 bindings.insert(name, id);
                 id
             }
@@ -758,20 +745,18 @@ struct Scope {
     captures: HashMap<ASTId, Capture>,
 }
 
-impl Scope {
-    fn child(&mut self) {
-        let c = Self {
+impl StackedStruct for Scope {
+    fn new_child(&self) -> Self {
+        Self {
             bindings: self.bindings.clone(),
             outer_vars: self.bindings.values().copied().collect(),
             captures: HashMap::new(),
             parent: None,
-        };
-        self.parent = Some(Box::new(std::mem::replace(self, c)));
+        }
     }
 
-    fn parent(&mut self) -> Self {
-        let parent = *self.parent.take().unwrap();
-        std::mem::replace(self, parent)
+    fn parent_field(&mut self) -> &mut Option<Box<Scope>> {
+        &mut self.parent
     }
 }
 

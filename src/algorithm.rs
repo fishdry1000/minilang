@@ -1,12 +1,12 @@
 use std::{collections::HashMap, hash::Hash};
 
-#[derive(Debug)]
-pub struct UnionFind<T, H> {
+#[derive(Debug, Clone)]
+pub struct UnionMap<T, H> {
     parent: HashMap<T, T>,
     heads: HashMap<T, H>,
 }
 
-impl<T, H> Default for UnionFind<T, H> {
+impl<T, H> Default for UnionMap<T, H> {
     fn default() -> Self {
         Self {
             parent: HashMap::new(),
@@ -15,7 +15,7 @@ impl<T, H> Default for UnionFind<T, H> {
     }
 }
 
-impl<T: Hash + Eq + Clone, H> UnionFind<T, H> {
+impl<T: Hash + Eq + Clone, H> UnionMap<T, H> {
     pub fn find(&mut self, e: &T) -> T {
         match self.parent.get(e).cloned() {
             None => e.clone(),
@@ -27,7 +27,7 @@ impl<T: Hash + Eq + Clone, H> UnionFind<T, H> {
         }
     }
 
-    pub fn set_head<U: Default, E>(
+    pub fn insert<U: Default, E>(
         &mut self,
         e: &T,
         h: H,
@@ -42,7 +42,7 @@ impl<T: Hash + Eq + Clone, H> UnionFind<T, H> {
         Ok(equations)
     }
 
-    pub fn get_head(&mut self, e: &T) -> Option<&H> {
+    pub fn get(&mut self, e: &T) -> Option<&H> {
         let e = self.find(e);
         self.heads.get(&e)
     }
@@ -79,5 +79,26 @@ impl<T: Hash + Eq + Clone, H> UnionFind<T, H> {
         let a = self.find(a);
         let b = self.find(b);
         a == b
+    }
+}
+
+pub trait StackedStruct {
+    fn new_child(&self) -> Self;
+    fn parent_field(&mut self) -> &mut Option<Box<Self>>;
+
+    fn into_child(&mut self)
+    where
+        Self: Sized,
+    {
+        let c = self.new_child();
+        *self.parent_field() = Some(Box::new(std::mem::replace(self, c)));
+    }
+
+    fn into_parent(&mut self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        let parent = *self.parent_field().take()?;
+        Some(std::mem::replace(self, parent))
     }
 }
