@@ -13,6 +13,18 @@ pub(super) struct Compiler {
     addresses: HashMap<ASTId, Address>,
     locals: Vec<BTreeSet<Address>>,
     builtins: HashMap<Builtin, Function>,
+    tuple_entry: Option<Function>,
+    union_entry: Option<Function>,
+}
+
+const TUPLE_FIELDS_START: usize = 1;
+const UNION_INDEX: usize = 1;
+const UNION_PAYLOAD: usize = 2;
+
+#[derive(Clone, Copy)]
+enum Aggregate {
+    Tuple,
+    Union,
 }
 
 impl Compiler {
@@ -24,6 +36,8 @@ impl Compiler {
             addresses: HashMap::new(),
             locals: Vec::new(),
             builtins: HashMap::new(),
+            tuple_entry: None,
+            union_entry: None,
         }
     }
 
@@ -57,8 +71,8 @@ impl Compiler {
         } else {
             let argument = self.ra.new_address();
             self.store(function, argument);
-            for offset in 0..2 {
-                self.load_field(function, argument, offset);
+            for index in 0..2 {
+                self.load_field(function, argument, TUPLE_FIELDS_START + index);
                 self.emit(function, Code::Deref);
             }
             self.emit(function, operation);
@@ -66,6 +80,46 @@ impl Compiler {
 
         self.builtins.insert(builtin, function);
         Some(function)
+    }
+
+    fn aggregate_entry(&mut self, kind: Aggregate) -> Function {
+        let entry = match kind {
+            Aggregate::Tuple => self.tuple_entry,
+            Aggregate::Union => self.union_entry,
+        };
+        if let Some(entry) = entry {
+            return entry;
+        }
+
+        let function = self.new_function(Vec::new());
+        // The aggregate's first slot is its entry point, just as for a closure.
+        let callee = self.ra.new_address();
+        let argument = self.ra.new_address();
+        self.store(function, callee);
+        self.emit(function, Code::Deref);
+        self.store(function, argument);
+        match kind {
+            Aggregate::Tuple => {
+                self.load_field(function, argument, UNION_PAYLOAD);
+                self.load_selected_field(function, callee, argument);
+                self.tuple_entry = Some(function);
+            }
+            Aggregate::Union => {
+                self.load_selected_field(function, argument, callee);
+                self.load_field(function, callee, UNION_PAYLOAD);
+                self.union_entry = Some(function);
+            }
+        }
+        self.emit_call(function);
+        self.emit(function, Code::Deref);
+        function
+    }
+
+    fn load_selected_field(&mut self, function: Function, tuple: Address, union: Address) {
+        self.field_address(function, tuple, TUPLE_FIELDS_START);
+        self.load_field(function, union, UNION_INDEX);
+        self.emit(function, Code::Add);
+        self.emit(function, Code::Deref);
     }
 
     fn new_function(&mut self, instructions: Vec<Code>) -> Function {
@@ -175,7 +229,7 @@ impl Compiler {
             LoweredASTKind::Tuple(patterns) => {
                 self.store(function, addr);
                 for (index, pattern) in patterns.into_iter().enumerate() {
-                    self.load_field(function, addr, index);
+                    self.load_field(function, addr, TUPLE_FIELDS_START + index);
                     self.bind(pattern, function);
                 }
             }
@@ -228,11 +282,17 @@ impl Compiler {
                 self.emit_func(function, builtin, &[]);
             }
             LoweredASTKind::Tuple(items) => {
-                let len = items.len();
+                let slots = if items.is_empty() {
+                    0
+                } else {
+                    let entry = self.aggregate_entry(Aggregate::Tuple);
+                    self.emit(function, Code::Push(Literal::Function(entry)));
+                    TUPLE_FIELDS_START + items.len()
+                };
                 for item in items {
                     self.compile_ast(item, function);
                 }
-                self.allocate(function, len);
+                self.allocate(function, slots);
                 self.allocate(function, 1);
             }
             LoweredASTKind::Union {
@@ -240,9 +300,11 @@ impl Compiler {
                 index,
                 len: _,
             } => {
+                let entry = self.aggregate_entry(Aggregate::Union);
+                self.emit(function, Code::Push(Literal::Function(entry)));
                 self.emit(function, Code::Push(Literal::Int(index as i64)));
                 self.compile_ast(value, function);
-                self.allocate(function, 2);
+                self.allocate(function, UNION_PAYLOAD + 1);
                 self.allocate(function, 1);
             }
             LoweredASTKind::Bind { pattern, value } => {

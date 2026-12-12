@@ -46,6 +46,16 @@ pub enum CompileError {
     NameNotBound(String),
     #[error("not callable")]
     NotCallable(AST),
+    #[error("cannot call {0:?} with {1:?}")]
+    InvalidApplication(TypeTree, TypeTree),
+    #[error("cannot determine how to call {0:?} with {1:?}")]
+    AmbiguousApplication(TypeTree, TypeTree),
+    #[error("tuple has {tuple} fields but union has {union} variants")]
+    ApplicationLength { tuple: usize, union: usize },
+    #[error("union index {index} is outside its length {len}")]
+    InvalidUnionIndex { index: usize, len: usize },
+    #[error("tuple and union application selects the same types again")]
+    RecursiveApplication,
     #[error("mismatched type: {0:?}, excepted: {1:?}")]
     MismatchedType(TypeTree, TypeTree),
 }

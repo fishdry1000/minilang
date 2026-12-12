@@ -1,4 +1,8 @@
+mod application;
+
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+
+use application::ApplyConstraint;
 
 use crate::{
     algorithm::{StackedStruct, UnionMap},
@@ -105,6 +109,8 @@ enum TypeNode {
     Arrow {
         from: TypeId,
         to: TypeId,
+        // An inferred arrow has no body yet, so its call requirements are unknown.
+        applications: Option<Vec<ApplyConstraint>>,
     },
 }
 
@@ -114,7 +120,20 @@ impl TypeNode {
             Self::Scalar(_) => Vec::new(),
             Self::Tuple(items) => items.clone(),
             Self::Union { payload, .. } => vec![*payload],
-            Self::Arrow { from, to } => vec![*from, *to],
+            Self::Arrow {
+                from,
+                to,
+                applications,
+            } => {
+                let mut types = vec![*from, *to];
+                types.extend(
+                    applications
+                        .iter()
+                        .flatten()
+                        .flat_map(ApplyConstraint::types),
+                );
+                types
+            }
         }
     }
 
@@ -131,9 +150,19 @@ impl TypeNode {
                 index: *index,
                 len: *len,
             },
-            Self::Arrow { from, to } => Self::Arrow {
+            Self::Arrow {
+                from,
+                to,
+                applications,
+            } => Self::Arrow {
                 from: ty(*from),
                 to: ty(*to),
+                applications: applications.as_ref().map(|applications| {
+                    applications
+                        .iter()
+                        .map(|application| application.remap(&mut ty))
+                        .collect()
+                }),
             },
         }
     }
@@ -160,7 +189,9 @@ impl TypeScheme {
 #[derive(Debug, Default)]
 struct Unifier {
     head: UnionMap<TypeId, TypeNode>,
+    revision: usize,
     next_id: usize,
+    application_frames: Vec<Vec<ApplyConstraint>>,
 }
 
 fn solve_type_nodes(
@@ -188,12 +219,38 @@ fn solve_type_nodes(
             TypeNode::Arrow {
                 from: from_a,
                 to: to_a,
+                applications: applications_a,
             },
             TypeNode::Arrow {
                 from: from_b,
                 to: to_b,
+                applications: applications_b,
             },
-        ) => vec![(*from_a, *from_b), (*to_a, *to_b)],
+        ) => {
+            let applications = match (applications_a, applications_b) {
+                (Some(a), Some(b)) => {
+                    let mut applications = a.clone();
+                    for &application in b {
+                        if !applications.contains(&application) {
+                            applications.push(application);
+                        }
+                    }
+                    Some(applications)
+                }
+                (Some(applications), None) | (None, Some(applications)) => {
+                    Some(applications.clone())
+                }
+                (None, None) => None,
+            };
+            return Ok((
+                TypeNode::Arrow {
+                    from: *from_a,
+                    to: *to_a,
+                    applications,
+                },
+                vec![(*from_a, *from_b), (*to_a, *to_b)],
+            ));
+        }
         _ => return Err((a, b)),
     };
     Ok((a, equations))
@@ -242,7 +299,7 @@ impl Unifier {
                 index,
                 len,
             },
-            TypeNode::Arrow { from, to } => TypeTree::Arrow {
+            TypeNode::Arrow { from, to, .. } => TypeTree::Arrow {
                 from: Box::new(self.tree(from, visiting)),
                 to: Box::new(self.tree(to, visiting)),
             },
@@ -261,16 +318,7 @@ impl Unifier {
     fn unify(&mut self, constraint: Constraint) -> Result<(), CompileError> {
         match constraint.kind {
             ConstraintKind::Eq(type_id) => {
-                let equations = self
-                    .head
-                    .union(&constraint.object, &type_id, solve_type_nodes)
-                    .map_err(self.map_err())?;
-                for (object, type_id) in equations {
-                    self.unify(Constraint {
-                        object,
-                        kind: ConstraintKind::Eq(type_id),
-                    })?;
-                }
+                self.equate(constraint.object, type_id)?;
             }
             ConstraintKind::Tuple(type_ids) => {
                 self.set_head(constraint.object, TypeNode::Tuple(type_ids))?;
@@ -290,20 +338,40 @@ impl Unifier {
                 )?;
             }
             ConstraintKind::Arrow { from, to } => {
-                self.set_head(constraint.object, TypeNode::Arrow { from, to })?;
-            }
-            ConstraintKind::Call { callee, argument } => {
                 self.set_head(
-                    callee,
+                    constraint.object,
                     TypeNode::Arrow {
-                        from: argument,
-                        to: constraint.object,
+                        from,
+                        to,
+                        applications: Some(Vec::new()),
                     },
                 )?;
+            }
+            ConstraintKind::Call { callee, argument } => {
+                self.defer_application(ApplyConstraint {
+                    callee,
+                    argument,
+                    result: constraint.object,
+                });
             }
             ConstraintKind::Instantiate { scheme } => {
                 self.instantiate(&scheme, constraint.object)?;
             }
+        }
+        Ok(())
+    }
+
+    fn equate(&mut self, a: TypeId, b: TypeId) -> Result<(), CompileError> {
+        if self.head.eq(&a, &b) {
+            return Ok(());
+        }
+        let equations = self
+            .head
+            .union(&a, &b, solve_type_nodes)
+            .map_err(self.map_err())?;
+        self.revision += 1;
+        for (a, b) in equations {
+            self.equate(a, b)?;
         }
         Ok(())
     }
@@ -313,16 +381,15 @@ impl Unifier {
             .head
             .insert(&id, node, solve_type_nodes)
             .map_err(self.map_err())?;
-        for (object, type_id) in equations {
-            self.unify(Constraint {
-                object,
-                kind: ConstraintKind::Eq(type_id),
-            })?;
+        self.revision += 1;
+        for (a, b) in equations {
+            self.equate(a, b)?;
         }
         Ok(())
     }
 
     fn initialize(&mut self) -> Result<(), CompileError> {
+        self.begin_binding();
         for id in [TypeId::Int, TypeId::Float] {
             self.set_head(id, TypeNode::Scalar(id))?;
         }
@@ -422,6 +489,7 @@ impl LoweredASTManager {
         let mut this = Self::default();
         this.unifier.initialize()?;
         this.root = this.lower_inner(code)?;
+        this.unifier.finish_program()?;
         Ok(this)
     }
 
@@ -438,12 +506,7 @@ impl LoweredASTManager {
                 callee: self.get_type(*callee),
                 argument: self.get_type(*argument),
             },
-            LoweredASTKind::Transform {
-                parameter, body, ..
-            } => ConstraintKind::Arrow {
-                from: self.get_type(*parameter),
-                to: self.get_type(*body),
-            },
+            LoweredASTKind::Transform { .. } => return Ok(id),
             LoweredASTKind::Literal(literal) => match literal {
                 Literal::Int(_) => ConstraintKind::Eq(TypeId::Int),
                 Literal::Float(_) => ConstraintKind::Eq(TypeId::Float),
@@ -641,6 +704,7 @@ impl LoweredASTManager {
 
     fn resolve_transform(&mut self, parameter: AST, body: AST) -> Result<ASTId, CompileError> {
         self.scope.into_child();
+        self.unifier.begin_binding();
         let (parameter, body) = {
             let mut bindings = HashMap::new();
             let parameter = self.resolve_pattern(parameter, &mut bindings)?;
@@ -659,14 +723,21 @@ impl LoweredASTManager {
             })
             .collect::<Result<_, _>>()?;
 
-        self.new_node(LoweredASTKind::Transform {
+        let function = self.new_node(LoweredASTKind::Transform {
             parameter,
             body,
             captures,
-        })
+        })?;
+        self.unifier.finish_transform(
+            self.get_type(function),
+            self.get_type(parameter),
+            self.get_type(body),
+        )?;
+        Ok(function)
     }
 
     fn resolve_bind(&mut self, pattern: AST, value: AST) -> Result<ASTId, CompileError> {
+        self.unifier.solve_current_applications()?;
         let outer_bindings = self.scope.bindings.values().copied().collect();
         let mut bindings = HashMap::new();
         let pattern = self.resolve_pattern(pattern, &mut bindings)?;
@@ -675,12 +746,13 @@ impl LoweredASTManager {
             self.scope.bindings.entry(name.clone()).or_insert(id);
         }
 
+        self.unifier.begin_binding();
         let value = self.lower_inner(value)?;
         self.unifier.unify(Constraint {
             object: self.get_type(pattern),
             kind: ConstraintKind::Eq(self.get_type(value)),
         })?;
-        self.generalize_bindings(outer_bindings, bindings.values().copied());
+        self.generalize_bindings(outer_bindings, bindings.values().copied())?;
         self.scope.bindings.extend(bindings);
         self.new_node(LoweredASTKind::Bind { pattern, value })
     }
@@ -689,29 +761,24 @@ impl LoweredASTManager {
         &mut self,
         outer_bindings: Vec<ASTId>,
         bindings: impl Iterator<Item = ASTId>,
-    ) {
-        let mut pending: Vec<_> = outer_bindings
+    ) -> Result<(), CompileError> {
+        let environment: Vec<_> = outer_bindings
             .into_iter()
             .flat_map(|binding| self.binding_scheme(binding).outer_types)
             .collect();
-        let mut environment = HashSet::new();
-        while let Some(ty) = pending.pop() {
-            let ty = self.unifier.head.find(&ty);
-            if environment.insert(ty)
-                && let Some(node) = self.unifier.head.get(&ty)
-            {
-                pending.extend(node.children());
-            }
-        }
-        for binding in bindings {
-            let scheme = self
-                .unifier
-                .generalize(self.get_type(binding), &environment);
+        let bindings: Vec<_> = bindings.collect();
+        let types: Vec<_> = bindings
+            .iter()
+            .map(|&binding| self.get_type(binding))
+            .collect();
+        let schemes = self.unifier.finish_binding(&types, environment)?;
+        for (binding, scheme) in bindings.into_iter().zip(schemes) {
             let LoweredASTKind::Parameter(binding_scheme) = &mut self.nodes[binding.0].kind else {
                 unreachable!("bindings are parameter nodes")
             };
             *binding_scheme = Some(scheme);
         }
+        Ok(())
     }
 
     fn resolve_pattern(
@@ -813,6 +880,70 @@ mod tests {
         let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
         assert!(matches!(
             LoweredASTManager::lower(ast),
+            Err(CompileError::MismatchedType(..))
+        ));
+    }
+
+    #[test]
+    fn application_result_cannot_be_generalized_when_captured_inputs_are_fixed() {
+        let source = "outer = (f, x) -> (a = f x, a + 1, a 2), outer (x -> x, 10)";
+        let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
+        assert!(matches!(
+            LoweredASTManager::lower(ast),
+            Err(CompileError::InvalidApplication(..) | CompileError::MismatchedType(..))
+        ));
+    }
+
+    #[test]
+    fn an_unused_eager_initializer_must_satisfy_its_application_constraints() {
+        for source in [
+            "outer = f -> (unused = f ((x -> x), ()), 0), outer 1",
+            "invoke = f -> f ((x -> x), ()), outer = f -> (unused = invoke f, 0), outer 1",
+            "outer = f -> (unused = (() -> f ((x -> x), ()))(), 0), outer 1",
+        ] {
+            let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
+            assert!(matches!(
+                LoweredASTManager::lower(ast),
+                Err(CompileError::InvalidApplication(..))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_higher_order_call_checks_the_actual_closure_after_inferring_its_arrow_shape() {
+        let source = "invoke = f -> f 0, invoke (x -> x (| 3))";
+        let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
+        assert!(matches!(
+            LoweredASTManager::lower(ast),
+            Err(CompileError::InvalidApplication(..))
+        ));
+    }
+
+    #[test]
+    fn application_requires_matching_lengths_after_instantiation() {
+        let prefix = "apply = (f, x) -> f x, t = (x -> x, x -> x), u = ((x -> x) ||),";
+        for call in ["apply(t, (10 ||))", "apply(u, (10, 20))"] {
+            let source = format!("{prefix} {call}");
+            let ast = parser::parse(lexer::tokenize(&source).unwrap()).unwrap();
+            assert!(matches!(
+                LoweredASTManager::lower(ast),
+                Err(CompileError::ApplicationLength { tuple: 2, union: 3 })
+            ));
+        }
+    }
+
+    #[test]
+    fn selected_member_must_be_callable_with_the_selected_argument() {
+        let invalid_callee =
+            parser::parse(lexer::tokenize("t = (x -> x, 7), t (| 20)").unwrap()).unwrap();
+        assert!(matches!(
+            LoweredASTManager::lower(invalid_callee),
+            Err(CompileError::InvalidApplication(..))
+        ));
+        let bad_argument =
+            parser::parse(lexer::tokenize("u = (| (x -> x + 1)), u (10, 1.25)").unwrap()).unwrap();
+        assert!(matches!(
+            LoweredASTManager::lower(bad_argument),
             Err(CompileError::MismatchedType(..))
         ));
     }
