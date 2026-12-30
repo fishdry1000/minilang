@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::{
@@ -176,11 +176,85 @@ struct Unifier {
     calls: Vec<Call>,
 }
 
+type Equations = Vec<(TypeId, TypeId)>;
+
+// Local unknowns are universally quantified. Matching them by ordinary
+// unification would accept e.g. (a,b) -> a as (a,b) -> b. Each nested
+// signature gets its own renaming and returns only equations on captures.
+fn match_signatures(
+    left: &CallSignature,
+    left_env: &[(TypeId, TypeId)],
+    right: &CallSignature,
+    right_env: &[(TypeId, TypeId)],
+) -> Option<Equations> {
+    if left.calls.len() != right.calls.len() {
+        return None;
+    }
+    let mut pending = vec![(left.root, right.root)];
+    let mut left_calls = left.calls.clone();
+    let mut right_calls = right.calls.clone();
+
+    let left_env: HashMap<_, _> = left_env.iter().copied().collect();
+    let right_env: HashMap<_, _> = right_env.iter().copied().collect();
+    let mut equations = Vec::new();
+    let mut visited = HashSet::new();
+    let mut forward = HashMap::new();
+    let mut reverse = HashMap::new();
+    loop {
+        // Follow the result graph first: inlining a binding can reorder calls
+        // without changing which obligation produces each result. For calls
+        // disconnected from the result, keep their original relative order.
+        let Some((a, b)) = pending.pop() else {
+            let Some(a) = left_calls.pop() else { break };
+            let b = right_calls.pop()?;
+            pending.extend([
+                (a.callee, b.callee),
+                (a.argument, b.argument),
+                (a.result, b.result),
+            ]);
+            continue;
+        };
+        // Structured nodes may be shared differently, or form cycles.
+        if !visited.insert((a, b)) {
+            continue;
+        }
+        if let (Some(i), Some(j)) = (
+            left_calls.iter().position(|c| c.result == a),
+            right_calls.iter().position(|c| c.result == b),
+        ) {
+            let x = left_calls.remove(i);
+            let y = right_calls.remove(j);
+            pending.extend([(x.callee, y.callee), (x.argument, y.argument)]);
+        }
+        match (left.local_types.get(&a), right.local_types.get(&b)) {
+            (None, None) => equations.push((*left_env.get(&a)?, *right_env.get(&b)?)),
+            (Some(None), Some(None)) => {
+                if *forward.entry(a).or_insert(b) != b || *reverse.entry(b).or_insert(a) != a {
+                    return None;
+                }
+            }
+            (Some(Some(a)), Some(Some(b))) => pending.extend(match_nodes(a, b)?),
+            _ => return None,
+        }
+    }
+    Some(equations)
+}
+
 fn solve_type_nodes(
     a: TypeNode,
     b: TypeNode,
-) -> Result<(TypeNode, Vec<(TypeId, TypeId)>), (TypeNode, TypeNode)> {
-    let equations = match (&a, &b) {
+) -> Result<(TypeNode, Equations), (TypeNode, TypeNode)> {
+    match match_nodes(&a, &b) {
+        Some(equations) => Ok((a, equations)),
+        None => Err((a, b)),
+    }
+}
+
+fn match_nodes(a: &TypeNode, b: &TypeNode) -> Option<Equations> {
+    Some(match (a, b) {
+        (TypeNode::Signature(left, a), TypeNode::Signature(right, b)) => {
+            return match_signatures(left, a, right, b);
+        }
         (TypeNode::Scalar(a), TypeNode::Scalar(b)) if a == b => Vec::new(),
         (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => {
             a.iter().copied().zip(b.iter().copied()).collect()
@@ -207,9 +281,8 @@ fn solve_type_nodes(
                 to: to_b,
             },
         ) => vec![(*from_a, *from_b), (*to_a, *to_b)],
-        _ => return Err((a, b)),
-    };
-    Ok((a, equations))
+        _ => return None,
+    })
 }
 
 impl Unifier {
@@ -459,36 +532,66 @@ impl Unifier {
         environment: &HashSet<TypeId>,
         calls: &[Call],
     ) -> TypeNode {
-        let mut captures = HashSet::new();
         let root = self.head.find(&ty);
-        let mut scheme = CallSignature {
-            root,
-            local_types: HashMap::new(),
-            calls: calls
-                .iter()
-                .map(|c| c.remap(|id| self.head.find(&id)))
-                .collect(),
-        };
-        let mut pending = vec![root];
-        for call in &scheme.calls {
-            pending.extend([call.callee, call.argument, call.result]);
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|c| c.remap(|id| self.head.find(&id)))
+            .collect();
+        let mut roots = vec![root];
+        for call in &calls {
+            roots.extend([call.callee, call.argument, call.result]);
         }
-        while let Some(ty) = pending.pop() {
-            if environment.contains(&ty) {
-                captures.insert(ty);
-            } else if let Entry::Vacant(entry) = scheme.local_types.entry(ty) {
-                let node = self
-                    .head
-                    .get(&ty)
-                    .cloned()
-                    .map(|node| node.remap(|child| self.head.find(&child)));
-                if let Some(node) = &node {
-                    pending.extend(node.children());
+
+        // Only nodes depending on a quantified variable need fresh copies.
+        // Follow reverse edges so this also works for recursive components.
+        let mut parents: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
+        let mut graph = HashMap::new();
+        let mut local = HashSet::new();
+        let mut pending = roots.clone();
+        while let Some(id) = pending.pop() {
+            if environment.contains(&id) || graph.contains_key(&id) {
+                continue;
+            }
+            let node = self
+                .head
+                .get(&id)
+                .cloned()
+                .map(|node| node.remap(|child| self.head.find(&child)));
+            if let Some(node) = &node {
+                for child in node.children() {
+                    parents.entry(child).or_default().push(id);
+                    pending.push(child);
                 }
-                entry.insert(node);
+            } else {
+                local.insert(id);
+            }
+            graph.insert(id, node);
+        }
+        local.insert(root);
+        pending.extend(local.iter().copied());
+        while let Some(id) = pending.pop() {
+            for parent in parents.remove(&id).unwrap_or_default() {
+                if local.insert(parent) {
+                    pending.push(parent);
+                }
             }
         }
-        let env = captures.into_iter().map(|id| (id, id)).collect();
+
+        // Closed structure and captures both participate in outer unification.
+        // Thus returning a literal and returning a captured value of the same
+        // type have the same representation, even after partial application.
+        graph.retain(|id, _| local.contains(id));
+        let mut external = HashSet::new();
+        for node in graph.values().flatten() {
+            external.extend(node.children());
+        }
+        external.extend(roots);
+        let env = external.difference(&local).map(|&id| (id, id)).collect();
+        let scheme = CallSignature {
+            root,
+            local_types: graph,
+            calls,
+        };
         TypeNode::Signature(Rc::new(scheme), env)
     }
 
@@ -1014,6 +1117,60 @@ mod tests {
         check("f = x -> f x, f 1, f 1.25").unwrap();
         mismatch("f = x -> f (x, x), f 1");
         check("f = x -> (x, f), (_,g) = f 1, g 1.25").unwrap();
+    }
+
+    #[test]
+    fn inlining_a_polymorphic_argument_preserves_its_type() {
+        check("id = x -> x, f = x -> f id, f id").unwrap();
+        for (left, right) in [
+            ("x -> x", "y -> y"),
+            ("x -> (x, x)", "z -> (z, z)"),
+            ("x -> (x |)", "y -> (y |)"),
+            ("x -> y -> x", "a -> b -> a"),
+            ("f -> x -> f x", "g -> y -> g y"),
+            ("f -> (f 1, f 1.25)", "g -> (g 1, g 1.25)"),
+        ] {
+            // Compile only: the recursive call requires equal argument types.
+            check(&format!("loop = a -> loop ({left}), loop ({right})")).unwrap();
+        }
+        check("id = x -> x, loop = a -> loop (u -> id), loop (u -> (y -> y))").unwrap();
+    }
+
+    #[test]
+    fn inlining_calls_can_change_the_order_of_obligations() {
+        check("loop = a -> loop (f -> (b = f 1.25, c = f 1, (c,b))), loop (g -> ((), (), (g 1, g 1.25)))").unwrap();
+    }
+
+    #[test]
+    fn signature_equality_respects_binders_and_call_constraints() {
+        for (left, right) in [
+            ("x -> x", "x -> 1"),
+            ("(x,y) -> x", "(x,y) -> y"),
+            ("x -> y -> x", "x -> y -> y"),
+            ("x -> (x |)", "x -> (| x)"),
+            ("f -> f 1", "g -> g 1.25"),
+            ("f -> f 1", "g -> 1"),
+            ("f -> x -> f x", "g -> y -> y g"),
+        ] {
+            mismatch(&format!("loop = a -> loop ({left}), loop ({right})"));
+        }
+    }
+
+    #[test]
+    fn matching_closures_unifies_their_captured_types() {
+        let prefix = "make = x -> y -> x, loop = a -> loop (make 1)";
+        check(&format!("{prefix}, loop (make 2)")).unwrap();
+        mismatch(&format!("{prefix}, loop (make 1.25)"));
+        check(&format!("{prefix}, loop (z -> 1)")).unwrap();
+        mismatch(&format!("{prefix}, loop (z -> z)"));
+        check("make = x -> y -> x, loop = a -> loop (make (1,2)), loop (u -> (3,4))").unwrap();
+    }
+
+    #[test]
+    fn signature_comparison_terminates_on_recursive_types() {
+        check("p = (p, 1), q = (q, 2), loop = a -> loop (x -> p), loop (y -> q)").unwrap();
+        mismatch("p = (p, 1), q = (q, 1.25), loop = a -> loop (x -> p), loop (y -> q)");
+        check("loop = a -> loop (x -> (p = (p,x), p)), loop (y -> (q = (q,y), q))").unwrap();
     }
 
     #[test]
