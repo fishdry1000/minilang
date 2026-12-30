@@ -1,0 +1,18 @@
+id = x -> x,
+dup = x -> (x, x),
+use = f -> (f 1, f 1.25),
+apply = f -> x -> f x,
+(a, _) = apply use id,
+((b, c), _) = apply use dup,
+print a,
+print (b + c),
+
+offset = 2,
+add = x -> x + offset,
+p = (40, (), 7),
+first = (add | |),
+last = (| | id),
+print (p first),
+print (first p),
+print (apply p last),
+print (apply last p)

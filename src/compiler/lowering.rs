@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::rc::Rc;
 
 use crate::{
     algorithm::{StackedStruct, UnionMap},
@@ -20,7 +21,7 @@ pub(super) enum LoweredASTKind {
         captures: Vec<Capture>,
     },
     Literal(Literal),
-    Parameter(Option<TypeScheme>),
+    Parameter,
     FakeParameter {
         origin: ASTId,
     },
@@ -82,9 +83,6 @@ enum ConstraintKind {
         from: TypeId,
         to: TypeId,
     },
-    Instantiate {
-        scheme: TypeScheme,
-    },
 }
 
 #[derive(Debug)]
@@ -95,6 +93,8 @@ struct Constraint {
 
 #[derive(Debug, Clone, PartialEq)]
 enum TypeNode {
+    // Keep a generalized function polymorphic even when passed as a value.
+    Signature(Rc<CallSignature>, Vec<(TypeId, TypeId)>),
     Scalar(TypeId),
     Tuple(Vec<TypeId>),
     Union {
@@ -111,6 +111,7 @@ enum TypeNode {
 impl TypeNode {
     fn children(&self) -> Vec<TypeId> {
         match self {
+            Self::Signature(_, env) => env.iter().map(|&(_, id)| id).collect(),
             Self::Scalar(_) => Vec::new(),
             Self::Tuple(items) => items.clone(),
             Self::Union { payload, .. } => vec![*payload],
@@ -120,6 +121,10 @@ impl TypeNode {
 
     fn remap(&self, mut ty: impl FnMut(TypeId) -> TypeId) -> Self {
         match self {
+            Self::Signature(scheme, env) => Self::Signature(
+                scheme.clone(),
+                env.iter().map(|&(key, id)| (key, ty(id))).collect(),
+            ),
             Self::Scalar(id) => Self::Scalar(*id),
             Self::Tuple(items) => Self::Tuple(items.iter().copied().map(ty).collect()),
             Self::Union {
@@ -140,19 +145,26 @@ impl TypeNode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct TypeScheme {
+struct CallSignature {
     root: TypeId,
-    // Each use copies the local graph and keeps its references to outer types.
+    // Each call copies the local graph and keeps its references to outer types.
     local_types: HashMap<TypeId, Option<TypeNode>>,
-    outer_types: HashSet<TypeId>,
+    calls: Vec<Call>,
 }
 
-impl TypeScheme {
-    fn monomorphic(root: TypeId) -> Self {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Call {
+    callee: TypeId,
+    argument: TypeId,
+    result: TypeId,
+}
+
+impl Call {
+    fn remap(self, mut ty: impl FnMut(TypeId) -> TypeId) -> Self {
         Self {
-            root,
-            local_types: HashMap::new(),
-            outer_types: HashSet::from([root]),
+            callee: ty(self.callee),
+            argument: ty(self.argument),
+            result: ty(self.result),
         }
     }
 }
@@ -161,6 +173,7 @@ impl TypeScheme {
 struct Unifier {
     head: UnionMap<TypeId, TypeNode>,
     next_id: usize,
+    calls: Vec<Call>,
 }
 
 fn solve_type_nodes(
@@ -225,6 +238,10 @@ impl Unifier {
 
     fn tree_from_node(&mut self, node: TypeNode, visiting: &mut HashSet<TypeId>) -> TypeTree {
         match node {
+            TypeNode::Signature(scheme, env) => {
+                let root = self.instantiate(&scheme, &env, None);
+                self.tree(root, visiting)
+            }
             TypeNode::Scalar(id) => TypeTree::Leaf(id),
             TypeNode::Tuple(type_ids) if type_ids.is_empty() => TypeTree::Leaf(TypeId::Unit),
             TypeNode::Tuple(type_ids) => TypeTree::Tuple(
@@ -293,16 +310,11 @@ impl Unifier {
                 self.set_head(constraint.object, TypeNode::Arrow { from, to })?;
             }
             ConstraintKind::Call { callee, argument } => {
-                self.set_head(
+                self.calls.push(Call {
                     callee,
-                    TypeNode::Arrow {
-                        from: argument,
-                        to: constraint.object,
-                    },
-                )?;
-            }
-            ConstraintKind::Instantiate { scheme } => {
-                self.instantiate(&scheme, constraint.object)?;
+                    argument,
+                    result: constraint.object,
+                });
             }
         }
         Ok(())
@@ -341,17 +353,129 @@ impl Unifier {
         Ok(())
     }
 
-    fn generalize(&mut self, ty: TypeId, environment: &HashSet<TypeId>) -> TypeScheme {
+    fn equal(&mut self, object: TypeId, other: TypeId) -> Result<(), CompileError> {
+        self.unify(Constraint {
+            object,
+            kind: ConstraintKind::Eq(other),
+        })
+    }
+
+    // Solve only obligations created since this scope began. An unknown callee may later be
+    // a function, a tuple or a union, so it must not be forced to an arrow.
+    fn solve_calls(&mut self, start: usize) -> Result<(), CompileError> {
+        let mut work = self.calls.split_off(start);
+        // Self-application can repeatedly instantiate the same scheme with
+        // fresh variables. Allow independent calls their own expansion budget.
+        let mut budget = 10_000 + work.len() * 2;
+        loop {
+            let mut progress = false;
+            for call in work.drain(..) {
+                let Call {
+                    callee,
+                    argument,
+                    result,
+                } = call;
+                let Some(node) = self.head.get(&callee).cloned() else {
+                    self.calls.push(call);
+                    continue;
+                };
+                match node {
+                    TypeNode::Signature(scheme, env) => {
+                        let instance = self.instantiate(&scheme, &env, Some(callee));
+                        self.calls.push(Call {
+                            callee: instance,
+                            ..call
+                        });
+                    }
+                    TypeNode::Arrow { from, to } => {
+                        self.equal(from, argument)?;
+                        self.equal(result, to)?;
+                    }
+                    TypeNode::Tuple(ref items) if items.is_empty() => {
+                        return Err(self.map_err()((
+                            node,
+                            TypeNode::Arrow {
+                                from: argument,
+                                to: result,
+                            },
+                        )));
+                    }
+                    TypeNode::Tuple(_) | TypeNode::Union { .. } => {
+                        let Some(arg) = self.head.get(&argument).cloned() else {
+                            self.calls.push(call);
+                            continue;
+                        };
+                        match (node, arg) {
+                            (
+                                TypeNode::Tuple(items),
+                                TypeNode::Union {
+                                    payload,
+                                    index,
+                                    len,
+                                },
+                            )
+                            | (
+                                TypeNode::Union {
+                                    payload,
+                                    index,
+                                    len,
+                                },
+                                TypeNode::Tuple(items),
+                            ) if items.len() == len && index < len => {
+                                self.calls.push(Call {
+                                    callee: payload,
+                                    argument: items[index],
+                                    result,
+                                });
+                            }
+                            (a, b) => return Err(self.map_err()((a, b))),
+                        }
+                    }
+                    TypeNode::Scalar(_) => {
+                        return Err(self.map_err()((
+                            node,
+                            TypeNode::Arrow {
+                                from: argument,
+                                to: result,
+                            },
+                        )));
+                    }
+                }
+                progress = true;
+                budget = budget
+                    .checked_sub(1)
+                    .ok_or(CompileError::CallResolutionLimit)?;
+            }
+            if !progress {
+                return Ok(());
+            }
+            work = self.calls.split_off(start);
+        }
+    }
+
+    fn generalize(
+        &mut self,
+        ty: TypeId,
+        environment: &HashSet<TypeId>,
+        calls: &[Call],
+    ) -> TypeNode {
+        let mut captures = HashSet::new();
         let root = self.head.find(&ty);
-        let mut scheme = TypeScheme {
+        let mut scheme = CallSignature {
             root,
             local_types: HashMap::new(),
-            outer_types: HashSet::new(),
+            calls: calls
+                .iter()
+                .map(|c| c.remap(|id| self.head.find(&id)))
+                .collect(),
         };
         let mut pending = vec![root];
+        for call in &scheme.calls {
+            pending.extend([call.callee, call.argument, call.result]);
+        }
         while let Some(ty) = pending.pop() {
             if environment.contains(&ty) {
-                scheme.outer_types.insert(ty);
+                captures.insert(ty);
             } else if let Entry::Vacant(entry) = scheme.local_types.entry(ty) {
                 let node = self
                     .head
@@ -364,32 +488,41 @@ impl Unifier {
                 entry.insert(node);
             }
         }
-        scheme
+        let env = captures.into_iter().map(|id| (id, id)).collect();
+        TypeNode::Signature(Rc::new(scheme), env)
     }
 
-    fn instantiate(&mut self, scheme: &TypeScheme, target: TypeId) -> Result<(), CompileError> {
+    fn instantiate(
+        &mut self,
+        scheme: &CallSignature,
+        env: &[(TypeId, TypeId)],
+        callee: Option<TypeId>,
+    ) -> TypeId {
         // Allocate the entire instance before linking children, including cycles.
-        let fresh: HashMap<_, _> = scheme
-            .local_types
-            .keys()
-            .map(|&id| (id, self.new_type()))
-            .collect();
-        let instance = |id| fresh.get(&id).copied().unwrap_or(id);
-        let nodes = scheme
-            .local_types
-            .iter()
-            .filter_map(|(&id, node)| {
-                node.as_ref()
-                    .map(|node| (instance(id), node.remap(instance)))
-            })
-            .collect::<Vec<_>>();
-        for (id, node) in nodes {
-            self.set_head(id, node)?;
+        let mut fresh: HashMap<_, _> = env.iter().copied().collect();
+        for &id in scheme.local_types.keys() {
+            fresh.insert(id, self.new_type());
         }
-        self.unify(Constraint {
-            object: target,
-            kind: ConstraintKind::Eq(instance(scheme.root)),
-        })
+        let instance = |id| fresh.get(&id).copied().unwrap_or(id);
+        for (&id, node) in &scheme.local_types {
+            if let Some(node) = node {
+                self.set_head(instance(id), node.remap(instance))
+                    .expect("fresh type");
+            }
+        }
+        let root = instance(scheme.root);
+        if let Some(callee) = callee {
+            for call in &scheme.calls {
+                let mut call = call.remap(instance);
+                // Tie direct recursive calls to this invocation. Returning the
+                // function as data must preserve its full signature.
+                if self.head.eq(&call.callee, &callee) {
+                    call.callee = root;
+                }
+                self.calls.push(call);
+            }
+        }
+        root
     }
 }
 
@@ -422,6 +555,10 @@ impl LoweredASTManager {
         let mut this = Self::default();
         this.unifier.initialize()?;
         this.root = this.lower_inner(code)?;
+        this.unifier.solve_calls(0)?;
+        if !this.unifier.calls.is_empty() {
+            return Err(CompileError::UnresolvedCall);
+        }
         Ok(this)
     }
 
@@ -449,10 +586,10 @@ impl LoweredASTManager {
                 Literal::Float(_) => ConstraintKind::Eq(TypeId::Float),
                 _ => unreachable!("never constructed"),
             },
-            LoweredASTKind::Parameter(_) | LoweredASTKind::FakeParameter { .. } => return Ok(id),
-            LoweredASTKind::Reference { binding, .. } => ConstraintKind::Instantiate {
-                scheme: self.binding_scheme(*binding),
-            },
+            LoweredASTKind::Parameter | LoweredASTKind::FakeParameter { .. } => return Ok(id),
+            LoweredASTKind::Reference { binding, .. } => {
+                ConstraintKind::Eq(self.get_type(*binding))
+            }
             LoweredASTKind::Builtin(builtin) => match *builtin {
                 Builtin::Add | Builtin::Mul | Builtin::Sub | Builtin::Dev => {
                     ConstraintKind::Arrow {
@@ -482,6 +619,9 @@ impl LoweredASTManager {
             object: ty,
             kind: ck,
         })?;
+        if matches!(kind, LoweredASTKind::Builtin(Builtin::Print)) {
+            self.finish_signature(id, self.unifier.calls.len(), Vec::new())?;
+        }
         Ok(id)
     }
 
@@ -543,15 +683,6 @@ impl LoweredASTManager {
         };
         self.const_types.insert(ty, tid);
         tid
-    }
-
-    fn binding_scheme(&self, binding: ASTId) -> TypeScheme {
-        let node = &self.nodes[binding.0];
-        match &node.kind {
-            LoweredASTKind::Parameter(Some(scheme)) => scheme.clone(),
-            LoweredASTKind::Parameter(None) => TypeScheme::monomorphic(node.ty),
-            _ => unreachable!("binding are parameter nodes"),
-        }
     }
 
     fn get_type(&self, ast_id: ASTId) -> TypeId {
@@ -640,6 +771,7 @@ impl LoweredASTManager {
     }
 
     fn resolve_transform(&mut self, parameter: AST, body: AST) -> Result<ASTId, CompileError> {
+        let start = self.unifier.calls.len();
         self.scope.into_child();
         let (parameter, body) = {
             let mut bindings = HashMap::new();
@@ -647,10 +779,11 @@ impl LoweredASTManager {
             self.scope.bindings.extend(bindings);
             (parameter, self.lower_inner(body)?)
         };
-        let local = self.scope.into_parent();
-
+        let local = self.scope.into_parent().unwrap();
+        // Capture keys still point to the original bindings. Runtime slots
+        // below can be intermediate closure slots and have no inferred type.
+        let captured_types = local.captures.keys().map(|&id| self.get_type(id)).collect();
         let captures = local
-            .unwrap()
             .captures
             .into_values()
             .map(|mut c| {
@@ -659,41 +792,25 @@ impl LoweredASTManager {
             })
             .collect::<Result<_, _>>()?;
 
-        self.new_node(LoweredASTKind::Transform {
+        let function = self.new_node(LoweredASTKind::Transform {
             parameter,
             body,
             captures,
-        })
-    }
-
-    fn resolve_bind(&mut self, pattern: AST, value: AST) -> Result<ASTId, CompileError> {
-        let outer_bindings = self.scope.bindings.values().copied().collect();
-        let mut bindings = HashMap::new();
-        let pattern = self.resolve_pattern(pattern, &mut bindings)?;
-        // A new name can refer to itself. A shadowing RHS still sees the old name.
-        for (name, &id) in &bindings {
-            self.scope.bindings.entry(name.clone()).or_insert(id);
-        }
-
-        let value = self.lower_inner(value)?;
-        self.unifier.unify(Constraint {
-            object: self.get_type(pattern),
-            kind: ConstraintKind::Eq(self.get_type(value)),
         })?;
-        self.generalize_bindings(outer_bindings, bindings.values().copied());
-        self.scope.bindings.extend(bindings);
-        self.new_node(LoweredASTKind::Bind { pattern, value })
+        self.finish_signature(function, start, captured_types)?;
+        Ok(function)
     }
 
-    fn generalize_bindings(
+    // A function owns the calls in its body. Captured types stay shared with
+    // the enclosing scope, while each invocation gets fresh local variables.
+    fn finish_signature(
         &mut self,
-        outer_bindings: Vec<ASTId>,
-        bindings: impl Iterator<Item = ASTId>,
-    ) {
-        let mut pending: Vec<_> = outer_bindings
-            .into_iter()
-            .flat_map(|binding| self.binding_scheme(binding).outer_types)
-            .collect();
+        function: ASTId,
+        start: usize,
+        mut pending: Vec<TypeId>,
+    ) -> Result<(), CompileError> {
+        self.unifier.solve_calls(start)?;
+        let calls = self.unifier.calls.split_off(start);
         let mut environment = HashSet::new();
         while let Some(ty) = pending.pop() {
             let ty = self.unifier.head.find(&ty);
@@ -703,15 +820,32 @@ impl LoweredASTManager {
                 pending.extend(node.children());
             }
         }
-        for binding in bindings {
-            let scheme = self
-                .unifier
-                .generalize(self.get_type(binding), &environment);
-            let LoweredASTKind::Parameter(binding_scheme) = &mut self.nodes[binding.0].kind else {
-                unreachable!("bindings are parameter nodes")
-            };
-            *binding_scheme = Some(scheme);
+        let signature = self
+            .unifier
+            .generalize(self.get_type(function), &environment, &calls);
+        let ty = self.new_type();
+        self.unifier.set_head(ty, signature)?;
+        self.nodes[function.0].ty = ty;
+        Ok(())
+    }
+
+    fn resolve_bind(&mut self, pattern: AST, value: AST) -> Result<ASTId, CompileError> {
+        let mut bindings = HashMap::new();
+        let pattern = self.resolve_pattern(pattern, &mut bindings)?;
+        // A new name can refer to itself. A shadowing RHS still sees the old name.
+        for (name, &id) in &bindings {
+            self.scope.bindings.entry(name.clone()).or_insert(id);
         }
+
+        let start = self.unifier.calls.len();
+        let value = self.lower_inner(value)?;
+        self.unifier.unify(Constraint {
+            object: self.get_type(pattern),
+            kind: ConstraintKind::Eq(self.get_type(value)),
+        })?;
+        self.unifier.solve_calls(start)?;
+        self.scope.bindings.extend(bindings);
+        self.new_node(LoweredASTKind::Bind { pattern, value })
     }
 
     fn resolve_pattern(
@@ -728,7 +862,7 @@ impl LoweredASTManager {
                 self.new_node(LoweredASTKind::Tuple(ids))?
             }
             ASTKind::Const(Const::Name(name)) => {
-                let id = self.new_node(LoweredASTKind::Parameter(None))?;
+                let id = self.new_node(LoweredASTKind::Parameter)?;
                 bindings.insert(name, id);
                 id
             }
@@ -773,14 +907,14 @@ mod tests {
     use crate::{lexer, parser};
 
     #[test]
-    fn captured_polymorphic_binding_is_instantiated_at_each_reference() {
+    fn captured_polymorphic_function_is_instantiated_at_each_call() {
         let source = "id = x -> x, use = () -> (id 1, id 1.25), use()";
         let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
         LoweredASTManager::lower(ast).unwrap();
     }
 
     #[test]
-    fn tuple_bindings_generalize_after_solving_their_elements() {
+    fn destructuring_preserves_polymorphic_elements() {
         let source =
             "(first, second) = (x -> x, x -> x), first 1, first 1.25, second 1, second 1.25";
         let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
@@ -798,13 +932,116 @@ mod tests {
     }
 
     #[test]
-    fn rhs_inferred_parameter_structure_is_shared_with_inner_bindings() {
-        let source = "outer = f -> (apply = x -> f x, apply 1, apply 1.25)";
+    fn captured_calls_are_checked_against_the_supplied_function() {
+        let outer = "outer = f -> (apply = x -> f x, apply 1, apply 1.25)";
+        check(&format!("{outer}, id = x -> x, outer id")).unwrap();
+        mismatch(&format!("{outer}, inc = x -> x + 1, outer inc"));
+    }
+
+    fn check(source: &str) -> Result<LoweredASTManager, CompileError> {
         let ast = parser::parse(lexer::tokenize(source).unwrap()).unwrap();
-        assert!(matches!(
-            LoweredASTManager::lower(ast),
-            Err(CompileError::MismatchedType(..))
+        LoweredASTManager::lower(ast)
+    }
+
+    fn mismatch(source: &str) {
+        assert!(
+            matches!(check(source), Err(CompileError::MismatchedType(..))),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn qualified_calls_preserve_independent_result_types() {
+        let prefix = "id = x -> x, apply = f -> x -> f x, use = f -> (f 1, f 1.25)";
+        check(&format!("{prefix}, (a,b) = apply use id, a + 1")).unwrap();
+        mismatch(&format!("{prefix}, (a,b) = apply use id, b + 1"));
+        mismatch(&format!("{prefix}, inc = x -> x + 1, apply use inc"));
+        mismatch(&format!("{prefix}, apply use 1"));
+    }
+
+    #[test]
+    fn anonymous_function_arguments_keep_their_captures_monomorphic() {
+        let prefix = "use = f -> (f 1, f 1.25)";
+        check(&format!("{prefix}, use (x -> x)")).unwrap();
+        mismatch(&format!("{prefix}, use (x -> x + 1)"));
+        mismatch(&format!(
+            "{prefix}, outer = a -> use (x -> a), (b,c) = outer 1, c()"
         ));
+    }
+
+    #[test]
+    fn function_values_preserve_signatures_without_a_binding() {
+        let prefix = "use = f -> (f 1, f 1.25), make = () -> (x -> x), apply = f -> x -> f x";
+        for value in ["make ()", "print", "apply (x -> x)"] {
+            check(&format!("{prefix}, use ({value})")).unwrap();
+        }
+        mismatch(&format!("{prefix}, (a,b) = use (make ()), b + 1"));
+        mismatch(&format!("{prefix}, use (apply (x -> x + 1))"));
+    }
+
+    #[test]
+    fn container_elements_keep_their_own_call_signatures() {
+        let tuple = "use = (f, a) -> (f 1, f 1.25)";
+        check(&format!("{tuple}, use ((x -> x), ())")).unwrap();
+        mismatch(&format!("{tuple}, use ((x -> x + 1), ())"));
+        let union = "use = u -> (u (1, ()), (1.25, ()) u)";
+        check(&format!("{union}, first = ((x -> x) |), use first")).unwrap();
+        mismatch(&format!("{union}, use ((x -> x + 1) |)"));
+    }
+
+    #[test]
+    fn nested_signatures_share_captures_across_calls_but_not_instances() {
+        let prefix = "outer = x -> y -> z -> x, a = outer 1, b = outer 1.25";
+        check(&format!("{prefix}, a 1 () + a () 1.25")).unwrap();
+        mismatch(&format!("{prefix}, b 1 () + 1"));
+    }
+
+    #[test]
+    fn unresolved_calls_must_belong_to_a_signature() {
+        check("apply = f -> x -> f x").unwrap();
+        assert!(matches!(
+            check("x = x, x 1"),
+            Err(CompileError::UnresolvedCall)
+        ));
+        assert!(matches!(
+            check("x = x, unused = x 1, ()"),
+            Err(CompileError::UnresolvedCall)
+        ));
+    }
+
+    #[test]
+    fn recursion_shares_one_arrow_only_for_recursive_calls() {
+        check("f = x -> f x, f 1, f 1.25").unwrap();
+        mismatch("f = x -> f (x, x), f 1");
+        check("f = x -> (x, f), (_,g) = f 1, g 1.25").unwrap();
+    }
+
+    #[test]
+    fn recursive_call_expansion_is_bounded() {
+        assert!(matches!(
+            check("omega = x -> x x, omega omega"),
+            Err(CompileError::CallResolutionLimit)
+        ));
+    }
+
+    #[test]
+    fn unused_initializers_still_check_transitive_calls() {
+        mismatch("bad = f -> (x = f 1, y = x 2, ()), id = a -> a, bad id");
+        mismatch("bad = f -> (x = (1, 2) f, ()), bad 1");
+    }
+
+    #[test]
+    fn dispatch_checks_length_payload_and_selected_slot() {
+        for source in [
+            "bad = x -> () x",
+            "p = (1,2), id = x -> x, p (id | |)",
+            "p = (1,2), id = x -> x, (| | id) p",
+            "p = (1,2), p (| 1)",
+            "inc = x -> x + 1, (| inc) (1, 1.25)",
+            "apply = f -> x -> f x, apply (1,2) (3,4)",
+        ] {
+            mismatch(source);
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ pub(super) struct Compiler {
     addresses: HashMap<ASTId, Address>,
     locals: Vec<BTreeSet<Address>>,
     builtins: HashMap<Builtin, Function>,
+    tuple_call: Option<Function>,
+    union_call: Option<Function>,
 }
 
 impl Compiler {
@@ -24,6 +26,8 @@ impl Compiler {
             addresses: HashMap::new(),
             locals: Vec::new(),
             builtins: HashMap::new(),
+            tuple_call: None,
+            union_call: None,
         }
     }
 
@@ -57,7 +61,7 @@ impl Compiler {
         } else {
             let argument = self.ra.new_address();
             self.store(function, argument);
-            for offset in 0..2 {
+            for offset in 1..=2 {
                 self.load_field(function, argument, offset);
                 self.emit(function, Code::Deref);
             }
@@ -152,6 +156,40 @@ impl Compiler {
         self.allocate(function, 1);
     }
 
+    // Like closures, nonempty tuples and unions carry a call entry at offset 0.
+    // Both entries normalize the operands to tuple base and union base, then
+    // invoke the payload with the selected field reference.
+    fn dispatch_entry(&mut self, tuple_first: bool) -> Function {
+        let (tuple, union) = if tuple_first {
+            if let Some(entry) = self.tuple_call {
+                return entry;
+            }
+            (SAVED_BASE, CALL_ARGUMENT)
+        } else {
+            if let Some(entry) = self.union_call {
+                return entry;
+            }
+            (CALL_ARGUMENT, SAVED_BASE)
+        };
+        let entry = self.new_function(Vec::new());
+        if tuple_first {
+            self.tuple_call = Some(entry);
+        } else {
+            self.union_call = Some(entry);
+        }
+        self.store(entry, SAVED_BASE);
+        self.emit(entry, Code::Deref);
+        self.store(entry, CALL_ARGUMENT);
+        self.field_address(entry, tuple, 1);
+        self.load_field(entry, union, 1);
+        self.emit(entry, Code::Add);
+        self.emit(entry, Code::Deref);
+        self.load_field(entry, union, 2);
+        self.emit_call(entry);
+        self.emit(entry, Code::Deref);
+        entry
+    }
+
     fn emit_const(&mut self, function: Function, literal: Literal) {
         self.emit(function, Code::Push(literal));
         self.allocate(function, 1);
@@ -175,11 +213,11 @@ impl Compiler {
             LoweredASTKind::Tuple(patterns) => {
                 self.store(function, addr);
                 for (index, pattern) in patterns.into_iter().enumerate() {
-                    self.load_field(function, addr, index);
+                    self.load_field(function, addr, index + 1);
                     self.bind(pattern, function);
                 }
             }
-            LoweredASTKind::Parameter(_) => {
+            LoweredASTKind::Parameter => {
                 self.load(function, addr);
                 self.emit(function, Code::Store);
             }
@@ -215,7 +253,7 @@ impl Compiler {
                 self.emit_func(function, new_func, &captures);
             }
             LoweredASTKind::Literal(literal) => self.emit_const(function, literal),
-            LoweredASTKind::Parameter(_) | LoweredASTKind::FakeParameter { .. } => {
+            LoweredASTKind::Parameter | LoweredASTKind::FakeParameter { .. } => {
                 let addr = self.get_addr(ast.id);
                 self.load(function, addr);
             }
@@ -228,7 +266,11 @@ impl Compiler {
                 self.emit_func(function, builtin, &[]);
             }
             LoweredASTKind::Tuple(items) => {
-                let len = items.len();
+                let len = items.len() + usize::from(!items.is_empty());
+                if !items.is_empty() {
+                    let entry = self.dispatch_entry(true);
+                    self.emit(function, Code::Push(Literal::Function(entry)));
+                }
                 for item in items {
                     self.compile_ast(item, function);
                 }
@@ -240,9 +282,11 @@ impl Compiler {
                 index,
                 len: _,
             } => {
+                let entry = self.dispatch_entry(false);
+                self.emit(function, Code::Push(Literal::Function(entry)));
                 self.emit(function, Code::Push(Literal::Int(index as i64)));
                 self.compile_ast(value, function);
-                self.allocate(function, 2);
+                self.allocate(function, 3);
                 self.allocate(function, 1);
             }
             LoweredASTKind::Bind { pattern, value } => {
@@ -264,7 +308,7 @@ impl Compiler {
                     self.initialize_bindings(item, function);
                 }
             }
-            LoweredASTKind::Parameter(_) => {
+            LoweredASTKind::Parameter => {
                 let addr = self.get_addr(pattern.id);
                 self.load(function, NEXT_ADDRESS);
                 self.advance_heap(function, 1);

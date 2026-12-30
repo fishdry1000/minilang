@@ -42,3 +42,19 @@ fn reentrant_calls_keep_the_callers_parameters() {
 fn recursive_tuples_can_retain_their_own_binding() {
     assert_stdout(run("examples/infinity.mini").unwrap(), "1000\n");
 }
+
+#[test]
+fn qualified_calls_and_symmetric_dispatch_work_through_apply() {
+    assert_stdout(
+        run("tests/fixtures/call.mini").unwrap(),
+        "1\n2\n42\n42\n7\n7\n",
+    );
+}
+
+#[test]
+fn call_signatures_survive_returns_containers_and_captures() {
+    assert_stdout(
+        run("tests/fixtures/signatures.mini").unwrap(),
+        "11\n22\n33\n44\n44\n55\n",
+    );
+}

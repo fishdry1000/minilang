@@ -38,6 +38,10 @@ pub enum ParserError {
 
 #[derive(Debug, Error)]
 pub enum CompileError {
+    #[error("cannot resolve call outside a function signature")]
+    UnresolvedCall,
+    #[error("call constraint resolution limit exceeded")]
+    CallResolutionLimit,
     #[error("pattern error")]
     PatternError,
     #[error("mismatched type: received: {received:?}")]
