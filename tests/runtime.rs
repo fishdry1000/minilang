@@ -44,10 +44,10 @@ fn recursive_tuples_can_retain_their_own_binding() {
 }
 
 #[test]
-fn qualified_calls_and_symmetric_dispatch_work_through_apply() {
+fn qualified_calls_and_directional_dispatch_work_through_apply() {
     assert_stdout(
         run("tests/fixtures/call.mini").unwrap(),
-        "1\n2\n42\n42\n7\n7\n",
+        "1\n2\n42\n42\n7\n7\n20\n30\n101\n",
     );
 }
 

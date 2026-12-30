@@ -486,8 +486,14 @@ impl Unifier {
                                     index,
                                     len,
                                 },
-                            )
-                            | (
+                            ) if items.len() == len && index < len => {
+                                self.calls.push(Call {
+                                    callee: items[index],
+                                    argument: payload,
+                                    result,
+                                });
+                            }
+                            (
                                 TypeNode::Union {
                                     payload,
                                     index,
@@ -1087,7 +1093,7 @@ mod tests {
         let tuple = "use = (f, a) -> (f 1, f 1.25)";
         check(&format!("{tuple}, use ((x -> x), ())")).unwrap();
         mismatch(&format!("{tuple}, use ((x -> x + 1), ())"));
-        let union = "use = u -> (u (1, ()), (1.25, ()) u)";
+        let union = "use = u -> (u (1, ()), u (1.25, ()))";
         check(&format!("{union}, first = ((x -> x) |), use first")).unwrap();
         mismatch(&format!("{union}, use ((x -> x + 1) |)"));
     }
@@ -1194,6 +1200,9 @@ mod tests {
             "p = (1,2), id = x -> x, p (id | |)",
             "p = (1,2), id = x -> x, (| | id) p",
             "p = (1,2), p (| 1)",
+            "p = (1,2), p (| (x -> x))",
+            "p = (1,2), (| 1) (x -> x, y -> y)",
+            "inc = x -> x + 1, (inc, inc) (| 1.25)",
             "inc = x -> x + 1, (| inc) (1, 1.25)",
             "apply = f -> x -> f x, apply (1,2) (3,4)",
         ] {

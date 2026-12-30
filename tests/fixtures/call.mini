@@ -12,7 +12,16 @@ add = x -> x + offset,
 p = (40, (), 7),
 first = (add | |),
 last = (| | id),
-print (p first),
+handlers = (add, (), id),
+print (handlers (40 | |)),
 print (first p),
-print (apply p last),
-print (apply last p)
+print (apply handlers (| | 7)),
+print (apply last p),
+
+left = (x -> 10, x -> 20),
+right = (| (x -> 30)),
+print (left right),
+print (right left),
+
+or = (i -> i, i -> i + 100),
+print (or (| 1))

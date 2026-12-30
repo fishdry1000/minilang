@@ -7,7 +7,7 @@ unpack = (f, n) -> (f n, f 1.25),
 (b, _) = unpack ((x -> x), 22),
 print b,
 
-select = u -> (u (33, ()), (1.25, ()) u),
+select = u -> (u (33, ()), u (1.25, ())),
 (c, _) = select ((x -> x) |),
 print c,
 

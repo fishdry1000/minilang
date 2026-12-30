@@ -157,8 +157,7 @@ impl Compiler {
     }
 
     // Like closures, nonempty tuples and unions carry a call entry at offset 0.
-    // Both entries normalize the operands to tuple base and union base, then
-    // invoke the payload with the selected field reference.
+    // The union selects the slot. Push the right operand before the left callee.
     fn dispatch_entry(&mut self, tuple_first: bool) -> Function {
         let (tuple, union) = if tuple_first {
             if let Some(entry) = self.tuple_call {
@@ -180,11 +179,16 @@ impl Compiler {
         self.store(entry, SAVED_BASE);
         self.emit(entry, Code::Deref);
         self.store(entry, CALL_ARGUMENT);
+        if tuple_first {
+            self.load_field(entry, union, 2);
+        }
         self.field_address(entry, tuple, 1);
         self.load_field(entry, union, 1);
         self.emit(entry, Code::Add);
         self.emit(entry, Code::Deref);
-        self.load_field(entry, union, 2);
+        if !tuple_first {
+            self.load_field(entry, union, 2);
+        }
         self.emit_call(entry);
         self.emit(entry, Code::Deref);
         entry
