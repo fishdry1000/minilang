@@ -13,5 +13,6 @@ add =
             2
     }
 
-print (if true (add 2 20) 0)
-print (if false 0 (add 5 1))
+a = (if true (add 2 20) 0)
+b = (if false 0 (add 5 1))
+print (a + b)

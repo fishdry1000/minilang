@@ -1,6 +1,7 @@
-make = x -> (f = () -> (print x, f), f),
-(_, first) = make 1,
-(_, second) = make 2,
-(_, next) = first(),
-second(),
-next()
+make = x -> (f = () -> (x, f), f)
+(_, first) = make 1
+(_, second) = make 2
+(a, next) = first()
+(b, _) = second()
+(c, _) = next()
+print (100 * a + 10 * b + c)

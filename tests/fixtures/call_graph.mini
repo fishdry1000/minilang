@@ -1,9 +1,7 @@
 id = x -> x
 t = f -> x -> f (f x)
-print (t t t t id 1)
-trace = x -> { print x, x }
-t trace 2
-(trace 3, trace 3)
+n = t t t t id 1
+inc = x -> x + 1
 flip = (x, y) -> (y, x)
 (a, b) = t t t t flip (42, 1.25)
-print a
+print (n + t inc 2 + a)

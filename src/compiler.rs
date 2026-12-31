@@ -10,6 +10,12 @@ pub type Address = usize;
 #[derive(Debug)]
 pub enum Code {
     Call,
+    DelayCall,
+    DelayRead,
+    Project,
+    Alias,
+    Force,
+    Swap,
     Push(Literal),
     Store,
     Deref,
@@ -26,6 +32,12 @@ pub enum Code {
 impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Code::DelayCall => write!(f, "delay_call"),
+            Code::DelayRead => write!(f, "delay_read"),
+            Code::Project => write!(f, "project"),
+            Code::Alias => write!(f, "alias"),
+            Code::Force => write!(f, "force"),
+            Code::Swap => write!(f, "swap"),
             Code::Call => write!(f, "call"),
             Code::Push(v) => write!(f, "push   {v}"),
             Code::Store => write!(f, "store"),
@@ -88,6 +100,7 @@ impl fmt::Display for ByteCode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Builtin {
+    Read,
     Print,
     Add,
     Mul,
@@ -97,6 +110,7 @@ enum Builtin {
 
 fn builtin_operation(name: &str) -> Option<Builtin> {
     Some(match name {
+        "read" => Builtin::Read,
         "print" => Builtin::Print,
         "+" => Builtin::Add,
         "*" => Builtin::Mul,
@@ -110,7 +124,7 @@ struct AddressAllocator {
     next: Address,
 }
 
-const NEXT_ADDRESS: Address = 0;
+pub(crate) const NEXT_ADDRESS: Address = 0;
 const SAVED_BASE: Address = 1;
 const CALL_ARGUMENT: Address = 2;
 const COMMON_DATA_START: Address = 3;

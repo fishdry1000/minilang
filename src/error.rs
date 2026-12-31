@@ -56,6 +56,16 @@ pub enum CompileError {
 
 #[derive(Debug, Error)]
 pub enum VMError {
+    #[error("cyclic demand while evaluating a lazy value")]
+    CyclicDemand,
+    #[error("read expected an integer, reached end of input")]
+    EndOfInput,
+    #[error("read expected an integer: {0}")]
+    InvalidInput(#[from] std::num::ParseIntError),
+    #[error("read failed: {0}")]
+    Input(#[from] std::io::Error),
+    #[error("division by zero")]
+    DivisionByZero,
     #[error("no such function: {0}")]
     NoSuchFunction(Function),
     #[error("empty stack error: {0}")]

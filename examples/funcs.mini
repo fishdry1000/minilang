@@ -1,8 +1,6 @@
 a = 3,
 inc = n -> n + a,
-print(inc 1),
 apply = (f, x) -> f x,
-print(apply(inc, a)),
+print (inc 1 + apply(inc, a))
 
-// 4
-// 6
+// 10

@@ -1173,6 +1173,7 @@ impl LoweredASTManager {
                         to: TypeId::Int,
                     }
                 }
+                Builtin::Read => ConstraintKind::Eq(TypeId::Int),
                 Builtin::Print => ConstraintKind::Arrow {
                     from: self.new_type(),
                     to: TypeId::Unit,

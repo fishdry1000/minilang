@@ -4,8 +4,6 @@ use = f -> (f 1, f 1.25),
 apply = f -> x -> f x,
 (a, _) = apply use id,
 ((b, c), _) = apply use dup,
-print a,
-print (b + c),
 
 offset = 2,
 add = x -> x + offset,
@@ -13,15 +11,16 @@ p = (40, (), 7),
 first = (add | |),
 last = (| | id),
 handlers = (add, (), id),
-print (handlers (40 | |)),
-print (first p),
-print (apply handlers (| | 7)),
-print (apply last p),
+direct = (handlers (40 | |)),
+selected = (first p),
+viaTuple = (apply handlers (| | 7)),
+viaUnion = (apply last p),
 
 left = (x -> 10, x -> 20),
 right = (| (x -> 30)),
-print (left right),
-print (right left),
+leftResult = (left right),
+rightResult = (right left),
 
 or = (i -> i, i -> i + 100),
-print (or (| 1))
+fallback = (or (| 1))
+print (a + b + c + direct + selected + viaTuple + viaUnion + leftResult - rightResult + fallback)

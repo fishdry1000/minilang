@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::compiler::{
-    Address, AddressAllocator, Builtin, ByteCode, CALL_ARGUMENT, COMMON_DATA_START, Code, Function,
-    Literal, NEXT_ADDRESS, SAVED_BASE,
+    Address, AddressAllocator, Builtin, ByteCode, CALL_ARGUMENT, Code, Function, Literal,
+    NEXT_ADDRESS, SAVED_BASE,
     lowering::{ASTId, Capture, LoweredASTKind, LoweredASTManager},
 };
 
@@ -11,7 +11,6 @@ pub(super) struct Compiler {
     ra: AddressAllocator,
     manager: LoweredASTManager,
     addresses: HashMap<ASTId, Address>,
-    locals: Vec<BTreeSet<Address>>,
     builtins: HashMap<Builtin, Function>,
     tuple_call: Option<Function>,
     union_call: Option<Function>,
@@ -24,7 +23,6 @@ impl Compiler {
             ra: AddressAllocator::new(),
             manager,
             addresses: HashMap::new(),
-            locals: Vec::new(),
             builtins: HashMap::new(),
             tuple_call: None,
             union_call: None,
@@ -38,12 +36,13 @@ impl Compiler {
             .or_insert_with(|| self.ra.new_address())
     }
 
-    fn builtin_function(&mut self, builtin: Builtin) -> Option<Function> {
+    fn builtin_function(&mut self, builtin: Builtin) -> Function {
         if let Some(&function) = self.builtins.get(&builtin) {
-            return Some(function);
+            return function;
         }
 
         let operation = match builtin {
+            Builtin::Read => unreachable!("read is a value"),
             Builtin::Print => Code::Print,
             Builtin::Add => Code::Add,
             Builtin::Mul => Code::Mul,
@@ -54,27 +53,29 @@ impl Compiler {
         let function = self.new_function(Vec::new());
         // The stack contains the argument reference and then the closure base.
         self.store(function, SAVED_BASE);
-        self.emit(function, Code::Deref);
+        self.emit(function, Code::Force);
         if matches!(operation, Code::Print) {
             self.emit(function, Code::Print);
             self.allocate(function, 0);
         } else {
             let argument = self.ra.new_address();
             self.store(function, argument);
-            for offset in 1..=2 {
-                self.load_field(function, argument, offset);
-                self.emit(function, Code::Deref);
-            }
+            // Keep both references on the stack across reentrant forces.
+            self.load_field(function, argument, 2);
+            self.load_field(function, argument, 1);
+            self.emit(function, Code::Force);
+            self.emit(function, Code::Swap);
+            self.emit(function, Code::Force);
             self.emit(function, operation);
         }
 
+        self.allocate(function, 1);
         self.builtins.insert(builtin, function);
-        Some(function)
+        function
     }
 
     fn new_function(&mut self, instructions: Vec<Code>) -> Function {
         self.byte_code.0.push(instructions);
-        self.locals.push(BTreeSet::new());
         self.byte_code.0.len() - 1
     }
 
@@ -83,9 +84,6 @@ impl Compiler {
     }
 
     fn store(&mut self, function: Function, addr: Address) {
-        if addr >= COMMON_DATA_START {
-            self.locals[function].insert(addr);
-        }
         self.emit(function, Code::Push(Literal::Address(addr)));
         self.emit(function, Code::Store);
     }
@@ -134,63 +132,39 @@ impl Compiler {
         self.store(function, NEXT_ADDRESS);
     }
 
-    fn emit_call(&mut self, function: Function) {
-        self.emit(function, Code::Deref);
-        self.store(function, SAVED_BASE);
-        self.store(function, CALL_ARGUMENT);
-
-        // A reentrant call can overwrite the caller's static slots.
-        let locals: Vec<_> = self.locals[function].iter().copied().collect();
-        for &slot in &locals {
-            self.load(function, slot);
-        }
-        self.load(function, CALL_ARGUMENT);
-        self.load(function, SAVED_BASE);
-        self.load_field(function, SAVED_BASE, 0);
-        self.emit(function, Code::Call);
-        self.store(function, SAVED_BASE);
-        for slot in locals.into_iter().rev() {
-            self.store(function, slot);
-        }
-        self.load(function, SAVED_BASE);
-        self.allocate(function, 1);
-    }
-
     // Like closures, nonempty tuples and unions carry a call entry at offset 0.
     // The union selects the slot. Push the right operand before the left callee.
     fn dispatch_entry(&mut self, tuple_first: bool) -> Function {
-        let (tuple, union) = if tuple_first {
-            if let Some(entry) = self.tuple_call {
-                return entry;
-            }
-            (SAVED_BASE, CALL_ARGUMENT)
+        let cached = if tuple_first {
+            self.tuple_call
         } else {
-            if let Some(entry) = self.union_call {
-                return entry;
-            }
-            (CALL_ARGUMENT, SAVED_BASE)
+            self.union_call
         };
+        if let Some(entry) = cached {
+            return entry;
+        }
         let entry = self.new_function(Vec::new());
         if tuple_first {
             self.tuple_call = Some(entry);
+            // The tag is needed to find the callee, but the payload stays lazy.
+            self.emit(entry, Code::Swap);
+            self.emit(entry, Code::Force);
+            self.store(entry, CALL_ARGUMENT);
+            self.store(entry, SAVED_BASE);
+            self.load_field(entry, CALL_ARGUMENT, 2);
+            self.field_address(entry, SAVED_BASE, 1);
+            self.load_field(entry, CALL_ARGUMENT, 1);
+            self.emit(entry, Code::Add);
+            self.emit(entry, Code::Deref);
         } else {
             self.union_call = Some(entry);
+            // The payload may ignore its argument, including the tuple itself.
+            self.store(entry, SAVED_BASE);
+            self.load_field(entry, SAVED_BASE, 1);
+            self.emit(entry, Code::Project);
+            self.load_field(entry, SAVED_BASE, 2);
         }
-        self.store(entry, SAVED_BASE);
-        self.emit(entry, Code::Deref);
-        self.store(entry, CALL_ARGUMENT);
-        if tuple_first {
-            self.load_field(entry, union, 2);
-        }
-        self.field_address(entry, tuple, 1);
-        self.load_field(entry, union, 1);
-        self.emit(entry, Code::Add);
-        self.emit(entry, Code::Deref);
-        if !tuple_first {
-            self.load_field(entry, union, 2);
-        }
-        self.emit_call(entry);
-        self.emit(entry, Code::Deref);
+        self.emit(entry, Code::DelayCall);
         entry
     }
 
@@ -212,18 +186,19 @@ impl Compiler {
     fn bind(&mut self, pattern: ASTId, function: Function) {
         let pattern = self.manager.get_node(pattern);
         let addr = self.get_addr(pattern.id);
-        self.emit(function, Code::Deref);
         match pattern.kind {
             LoweredASTKind::Tuple(patterns) => {
                 self.store(function, addr);
                 for (index, pattern) in patterns.into_iter().enumerate() {
-                    self.load_field(function, addr, index + 1);
+                    self.load(function, addr);
+                    self.emit(function, Code::Push(Literal::Int(index as i64)));
+                    self.emit(function, Code::Project);
                     self.bind(pattern, function);
                 }
             }
             LoweredASTKind::Parameter => {
                 self.load(function, addr);
-                self.emit(function, Code::Store);
+                self.emit(function, Code::Alias);
             }
             _ => unreachable!("lowering guarantees a pattern"),
         }
@@ -236,7 +211,7 @@ impl Compiler {
             LoweredASTKind::Call { callee, argument } => {
                 self.compile_ast(argument, function);
                 self.compile_ast(callee, function);
-                self.emit_call(function);
+                self.emit(function, Code::DelayCall);
             }
             LoweredASTKind::Transform {
                 parameter,
@@ -253,7 +228,6 @@ impl Compiler {
                 self.initialize_bindings(parameter, new_func);
                 self.bind(parameter, new_func);
                 self.compile_ast(body, new_func);
-                self.emit(new_func, Code::Deref);
                 self.emit_func(function, new_func, &captures);
             }
             LoweredASTKind::Literal(literal) => self.emit_const(function, literal),
@@ -265,8 +239,9 @@ impl Compiler {
                 let addr = self.get_addr(slot);
                 self.load(function, addr);
             }
+            LoweredASTKind::Builtin(Builtin::Read) => self.emit(function, Code::DelayRead),
             LoweredASTKind::Builtin(builtin) => {
-                let builtin = self.builtin_function(builtin).unwrap();
+                let builtin = self.builtin_function(builtin);
                 self.emit_func(function, builtin, &[]);
             }
             LoweredASTKind::Tuple(items) => {
@@ -332,6 +307,7 @@ pub(super) fn compile(code: LoweredASTManager) -> ByteCode {
     let mut compiler = Compiler::new(code);
     let entry = compiler.new_function(Vec::new());
     compiler.compile_ast(root, entry);
+    compiler.emit(entry, Code::Force);
 
     // Dynamic allocations start after all addresses assigned during compilation.
     compiler.byte_code.0[entry].splice(
