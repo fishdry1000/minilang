@@ -58,3 +58,11 @@ fn call_signatures_survive_returns_containers_and_captures() {
         "11\n22\n33\n44\n44\n55\n",
     );
 }
+
+#[test]
+fn blocks_evaluate_in_order_and_return_the_last_value() {
+    assert_stdout(
+        run("tests/fixtures/blocks.mini").unwrap(),
+        "1\n2\n3\n42\n42\n4\n5\n",
+    );
+}

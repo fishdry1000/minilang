@@ -8,6 +8,8 @@ pub type Token = Spanned<TokenKind>;
 pub enum TokenKind {
     Open,
     Close,
+    BlockOpen,
+    BlockClose,
     Comma,
     Pipe,
     Const(Const),
@@ -28,8 +30,6 @@ const SPLITTERS: &[&str] = &[
 const OPEN_CHAR: char = '(';
 const CLOSE_CHAR: char = ')';
 const STR_CHAR: char = '"';
-const COMMA_CHAR: char = ',';
-const PIPE_CHAR: char = '|';
 const INLINE_COMMENT_STARTER: &str = "//";
 
 pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
@@ -50,28 +50,6 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
     }
 
     impl<'a> Eater<'a> {
-        fn get(self) -> Vec<Token> {
-            self.result
-                .into_iter()
-                .map(|t| match t {
-                    Token {
-                        span,
-                        value: TokenKind::Const(Const::Name(s)),
-                    } => Token {
-                        span,
-                        value: if s == String::from(PIPE_CHAR) {
-                            TokenKind::Pipe
-                        } else if s == String::from(COMMA_CHAR) {
-                            TokenKind::Comma
-                        } else {
-                            TokenKind::Const(Const::Name(s))
-                        },
-                    },
-                    t => t,
-                })
-                .collect()
-        }
-
         fn push<E>(&mut self, f: impl FnOnce(&str) -> Result<TokenKind, E>) -> Result<(), E> {
             if self.start != self.pos {
                 self.result.push(Token {
@@ -92,8 +70,14 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
         }
 
         fn push_name(&mut self) {
-            self.push::<()>(|s| Ok(TokenKind::Const(Const::Name(String::from(s)))))
-                .unwrap();
+            self.push::<()>(|s| {
+                Ok(match s {
+                    "|" => TokenKind::Pipe,
+                    "," => TokenKind::Comma,
+                    _ => TokenKind::Const(Const::Name(String::from(s))),
+                })
+            })
+            .unwrap();
         }
 
         fn push_num(&mut self) -> Result<(), LexerError> {
@@ -141,18 +125,43 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
         result: Vec::new(),
     };
 
+    let mut delimiters = Vec::new();
     while let Some(c) = eater.next() {
         match eater.status {
             Status::Normal => {
                 if c.is_whitespace() {
                     eater.step(c.len_utf8());
+                    // Only a newline directly inside braces separates expressions.
+                    if matches!(c, '\n' | '\r')
+                        && delimiters.last() == Some(&'{')
+                        && eater.result.last().is_some_and(|t| {
+                            !matches!(t.value, TokenKind::BlockOpen | TokenKind::Comma)
+                        })
+                    {
+                        eater.push::<()>(|_| Ok(TokenKind::Comma)).unwrap();
+                    }
                     eater.reset();
-                } else if c == OPEN_CHAR {
+                } else if matches!(c, OPEN_CHAR | CLOSE_CHAR | '{' | '}') {
+                    let kind = match c {
+                        OPEN_CHAR | '{' => {
+                            delimiters.push(c);
+                            if c == OPEN_CHAR {
+                                TokenKind::Open
+                            } else {
+                                TokenKind::BlockOpen
+                            }
+                        }
+                        _ => {
+                            delimiters.pop();
+                            if c == CLOSE_CHAR {
+                                TokenKind::Close
+                            } else {
+                                TokenKind::BlockClose
+                            }
+                        }
+                    };
                     eater.step(c.len_utf8());
-                    eater.push::<()>(|_| Ok(TokenKind::Open)).unwrap();
-                } else if c == CLOSE_CHAR {
-                    eater.step(c.len_utf8());
-                    eater.push::<()>(|_| Ok(TokenKind::Close)).unwrap();
+                    eater.push::<()>(|_| Ok(kind)).unwrap();
                 } else if eater.get_left().starts_with(INLINE_COMMENT_STARTER) {
                     eater.status = Status::InlineComment;
                 } else if c.is_ascii_digit() {
@@ -166,7 +175,7 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
             }
             Status::Name => {
                 if c.is_whitespace()
-                    || matches!(c, OPEN_CHAR | CLOSE_CHAR | STR_CHAR)
+                    || matches!(c, OPEN_CHAR | CLOSE_CHAR | STR_CHAR | '{' | '}')
                     || eater.get_left().starts_with(INLINE_COMMENT_STARTER)
                 {
                     eater.push_name();
@@ -185,6 +194,7 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
             }
             Status::InlineComment => {
                 if c == '\n' || c == '\r' {
+                    eater.reset();
                     eater.status = Status::Normal;
                 } else {
                     eater.step(c.len_utf8());
@@ -218,7 +228,7 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
         Status::Str => return Err(LexerError::StrError(eater.span())),
     }
 
-    Ok(eater.get())
+    Ok(eater.result)
 }
 
 #[cfg(test)]

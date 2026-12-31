@@ -1,0 +1,14 @@
+x = 40,
+print {
+    print 1, // explicit separator
+    print 2
+
+    y = {
+        print 3
+        x + 2
+    }
+    y
+},
+print y,
+id = { print 4, z -> z, },
+print (id 5)

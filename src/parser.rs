@@ -43,7 +43,11 @@ fn pipe_count(token: &Token) -> usize {
 }
 
 fn is_atom(token: &Token) -> bool {
-    pipe_count(token) == 0 && matches!(token.value, TokenKind::Const(_) | TokenKind::Open)
+    pipe_count(token) == 0
+        && matches!(
+            token.value,
+            TokenKind::Const(_) | TokenKind::Open | TokenKind::BlockOpen
+        )
 }
 
 fn sugar(name: &str) -> Option<Sugar> {
@@ -92,12 +96,40 @@ fn sugar(name: &str) -> Option<Sugar> {
     })
 }
 
+// { a, b, c } = (| | x -> x) (a, b, c). The parameter is local to the selector.
+fn desugar_block(mut items: Vec<AST>, span: Range<usize>) -> AST {
+    let len = items.len();
+    let node = |value| AST {
+        value,
+        span: span.clone(),
+    };
+    match len {
+        0 => return node(ASTKind::Tuple(items)),
+        1 => return node(items.pop().unwrap().value),
+        _ => {}
+    }
+    let name = |s: &str| node(ASTKind::Const(Const::Name(s.into())));
+    let call = |left, right| {
+        node(ASTKind::Call {
+            left: Box::new(left),
+            right: Box::new(right),
+        })
+    };
+    let identity = call(name("->"), node(ASTKind::Tuple(vec![name("x"), name("x")])));
+    let selector = node(ASTKind::Union {
+        value: Box::new(identity),
+        index: len - 1,
+        len,
+    });
+    call(selector, node(ASTKind::Tuple(items)))
+}
+
 pub fn parse(code: Vec<Token>) -> Result<AST, ParserError> {
     Parser {
         tokens: code,
         position: 0,
     }
-    .parse_sequence(None)
+    .parse_sequence(None, false)
 }
 
 struct Parser {
@@ -114,16 +146,28 @@ impl Parser {
         self.tokens.get(self.position + 1)
     }
 
-    fn parse_sequence(&mut self, open: Option<Range<usize>>) -> Result<AST, ParserError> {
-        let mut node = self.parse_tuple()?.unwrap_or(AST {
+    fn parse_sequence(
+        &mut self,
+        open: Option<Range<usize>>,
+        block: bool,
+    ) -> Result<AST, ParserError> {
+        let mut node = self.parse_tuple(block)?.unwrap_or(AST {
             value: ASTKind::Tuple(Vec::new()),
             span: 0..0,
         });
 
         let close = self.peek();
-        debug_assert!(close.is_none_or(|token| token.value == TokenKind::Close));
+
         match (open, close) {
             (Some(open), Some(close)) => {
+                let expected = if block {
+                    TokenKind::BlockClose
+                } else {
+                    TokenKind::Close
+                };
+                if close.value != expected {
+                    return Err(ParserError::ExtraClose(close.span.clone()));
+                }
                 node.span = open.start..close.span.end;
                 self.position += 1;
             }
@@ -134,7 +178,7 @@ impl Parser {
         Ok(node)
     }
 
-    fn parse_tuple(&mut self) -> Result<Option<AST>, ParserError> {
+    fn parse_tuple(&mut self, block: bool) -> Result<Option<AST>, ParserError> {
         let mut current = self.parse_union()?;
         let mut items = Vec::new();
         let mut span = None;
@@ -158,9 +202,13 @@ impl Parser {
             return Ok(current);
         };
         items.extend(current);
-        Ok(Some(AST {
-            value: ASTKind::Tuple(items),
-            span,
+        Ok(Some(if block {
+            desugar_block(items, span)
+        } else {
+            AST {
+                value: ASTKind::Tuple(items),
+                span,
+            }
         }))
     }
 
@@ -281,10 +329,11 @@ impl Parser {
                 self.position += 1;
                 Ok(atom)
             }
-            TokenKind::Open => {
+            TokenKind::Open | TokenKind::BlockOpen => {
+                let block = token.value == TokenKind::BlockOpen;
                 let open = token.span.clone();
                 self.position += 1;
-                self.parse_sequence(Some(open))
+                self.parse_sequence(Some(open), block)
             }
             _ => unreachable!("only constants and groups are atoms"),
         }
@@ -333,6 +382,32 @@ mod tests {
 
     fn parse_source(source: &str) -> TestAst {
         parse(lexer::tokenize(source).unwrap()).unwrap().into()
+    }
+
+    #[test]
+    fn blocks_select_the_last_expression() {
+        for source in [
+            "{a,b,c,}",
+            "{\na,\nb,\nc,\n}",
+            "{a\r\n// comment\r\nb\r\nc}",
+        ] {
+            assert_eq!(parse_source(source), parse_source("(| | x -> x)(a,b,c)"));
+        }
+        assert_eq!(parse_source("{\n}"), parse_source("()"));
+        assert_eq!(parse_source("{a,}"), name("a"));
+        assert_eq!(parse_source("{(a,b)}"), parse_source("(a,b)"));
+        assert_eq!(
+            parse_source("f{(g\n x)\ny}"),
+            parse_source("f ((| x -> x)(g x,y))")
+        );
+        assert_eq!(parse_source("f\nx"), parse_source("f x"));
+    }
+
+    #[test]
+    fn block_delimiters_must_match() {
+        for source in ["{a", "a}", "{a)", "(a}", "{a,,b}"] {
+            assert!(parse(lexer::tokenize(source).unwrap()).is_err(), "{source}");
+        }
     }
 
     #[test]
