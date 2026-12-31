@@ -57,6 +57,7 @@ pub enum TypeId {
     Var(usize),
     Int,
     Float,
+    Bool,
     Unit,
     Never,
 }
@@ -712,7 +713,7 @@ impl Unifier {
     }
 
     fn initialize(&mut self) -> Result<(), CompileError> {
-        for id in [TypeId::Int, TypeId::Float] {
+        for id in [TypeId::Int, TypeId::Float, TypeId::Bool] {
             self.set_head(id, TypeNode::Scalar(id))?;
         }
         self.unify(Constraint {
@@ -984,6 +985,20 @@ impl Unifier {
                         .cloned()
                         .expect("unknown dispatch was deferred");
                     match (node, arg) {
+                        // A comparison may select either unit slot at runtime.
+                        // Check both handlers against the same result type.
+                        (TypeNode::Tuple(items), TypeNode::Scalar(TypeId::Bool))
+                            if items.len() == 2 =>
+                        {
+                            for callee in items {
+                                self.calls.push(Call {
+                                    repeat: 1,
+                                    callee,
+                                    argument: TypeId::Unit,
+                                    result,
+                                });
+                            }
+                        }
                         (
                             TypeNode::Tuple(items),
                             TypeNode::Union {
@@ -1298,16 +1313,15 @@ impl LoweredASTManager {
             LoweredASTKind::Reference { binding, .. } => {
                 ConstraintKind::Eq(self.get_type(*binding))
             }
-            LoweredASTKind::Builtin(builtin) => match *builtin {
-                Builtin::Add | Builtin::Mul | Builtin::Sub | Builtin::Dev => {
-                    ConstraintKind::Arrow {
-                        from: self.new_const_type(TypeTree::Tuple(vec![
-                            TypeTree::Leaf(TypeId::Int),
-                            TypeTree::Leaf(TypeId::Int),
-                        ])),
-                        to: TypeId::Int,
-                    }
-                }
+            LoweredASTKind::Builtin(builtin) => ConstraintKind::Arrow {
+                from: self.new_const_type(TypeTree::Tuple(vec![
+                    TypeTree::Leaf(TypeId::Int),
+                    TypeTree::Leaf(TypeId::Int),
+                ])),
+                to: match builtin {
+                    Builtin::Compare(_) => TypeId::Bool,
+                    _ => TypeId::Int,
+                },
             },
             LoweredASTKind::Tuple(items) => {
                 ConstraintKind::Tuple(items.iter().map(|i| self.get_type(*i)).collect())

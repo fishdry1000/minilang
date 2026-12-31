@@ -47,6 +47,10 @@ impl Compiler {
         self.emit(function, Code::Force);
         let argument = self.ra.new_address();
         self.store(function, argument);
+        if matches!(builtin, Builtin::Compare(_)) {
+            let entry = self.dispatch_entry(false);
+            self.emit(function, Code::Push(Literal::Function(entry)));
+        }
         // Keep both references on the stack across reentrant forces.
         self.load_field(function, argument, 2);
         self.load_field(function, argument, 1);
@@ -54,12 +58,18 @@ impl Compiler {
         self.emit(function, Code::Swap);
         self.emit(function, Code::Force);
         let operation = match builtin {
+            Builtin::Compare(op) => Code::Compare(op),
             Builtin::Add => Code::Add,
             Builtin::Mul => Code::Mul,
             Builtin::Sub => Code::Sub,
             Builtin::Dev => Code::Dev,
         };
         self.emit(function, operation);
+        if matches!(builtin, Builtin::Compare(_)) {
+            // Same layout as (() |) and (| ()), with a runtime tag.
+            self.emit_const(function, Literal::Int(0));
+            self.allocate(function, 3);
+        }
         self.allocate(function, 1);
         self.builtins.insert(builtin, function);
         function

@@ -1,3 +1,7 @@
+true = 0 == 0
+false = 0 != 0
+if = bool -> t -> f -> (() -> t, () -> f) bool
+
 // IO actions are ordinary unions. Only the program entry interprets them.
 pure = x -> (x | |)
 print = n -> (| (n, pure ()) |)

@@ -231,3 +231,73 @@ fn recursive_io_reuses_the_input_action_until_eof() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("end of input"));
 }
+
+#[test]
+fn signed_integer_comparisons_cover_order_and_equality() {
+    for (op, expected) in [
+        ("==", "0\n1\n0\n"),
+        ("!=", "1\n0\n1\n"),
+        ("<", "1\n0\n0\n"),
+        ("<=", "1\n1\n0\n"),
+        (">", "0\n0\n1\n"),
+        (">=", "0\n1\n1\n"),
+    ] {
+        let source = format!(
+            "test = x -> print (if (x {op} 2 * 3 - 6) 1 0)
+             test (0 - 1); test 0; test 1"
+        );
+        assert_stdout(run_source(&source, ""), expected);
+    }
+}
+
+#[test]
+fn nested_if_accepts_blocks_and_runtime_input() {
+    let source = include_str!("../examples/if.mini");
+    for (input, expected) in [("-42\n", "-1\n"), ("0\n", "0\n"), ("42\n", "1\n")] {
+        assert_stdout(run_source(source, input), expected);
+    }
+}
+
+#[test]
+fn if_only_demands_the_selected_branch() {
+    let source = "read >>= n -> if (n == 0) {
+        print 9
+    } {
+        print (42 / n)
+    }";
+    assert_stdout(run_source(source, "0\n"), "9\n");
+    assert_stdout(run_source(source, "6\n"), "7\n");
+    let factorial = "f = n -> if (n == 0) 1 (n * f (n - 1)), print (f 5)";
+    assert_stdout(run_source(factorial, ""), "120\n");
+}
+
+#[test]
+fn booleans_and_if_are_first_class() {
+    let source = "not = b -> if b false true
+        choose = if (not (2 > 3))
+        print (choose 42 0);
+        print ((() -> 1, () -> 2) (3 < 2));
+        print (if (() |) 3 4);
+        print (if (| ()) 3 4)";
+    assert_stdout(run_source(source, ""), "42\n2\n3\n4\n");
+}
+
+#[test]
+fn dynamic_conditions_type_check_both_branches() {
+    for source in [
+        "print (if 1 2 3)",
+        "print (if (1 == 1) 42 1.25)",
+        "pure (1 < 1.25)",
+        "pure (true == false)",
+        "print ((() -> 1, 2) (1 < 2))",
+        "if (1 < 2) (print 1) (print 1.25)",
+    ] {
+        let output = run_source(source, "");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{source}"
+        );
+        assert!(stderr.contains("mismatched type"), "{source}: {stderr}");
+    }
+}

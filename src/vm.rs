@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::{
-    compiler::{Address, ByteCode, Code, Function, NEXT_ADDRESS},
+    compiler::{Address, ByteCode, Code, Comparison, Function, NEXT_ADDRESS},
     error::VMError,
 };
 
@@ -194,6 +194,20 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
                 let address = stack.last_mut().ok_or(VMError::EmptyStack(Code::Deref))?;
                 let slot = *address as Address;
                 *address = *heap.get(slot).ok_or(VMError::AddressOutOfBound(slot))?;
+            }
+            Code::Compare(op) => {
+                let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Compare(*op)))? as i64;
+                let lhs = stack.pop().ok_or(VMError::EmptyStack(Code::Compare(*op)))? as i64;
+                let yes = match op {
+                    Comparison::Eq => lhs == rhs,
+                    Comparison::Ne => lhs != rhs,
+                    Comparison::Lt => lhs < rhs,
+                    Comparison::Le => lhs <= rhs,
+                    Comparison::Gt => lhs > rhs,
+                    Comparison::Ge => lhs >= rhs,
+                };
+                // True occupies the first union slot.
+                stack.push(Slot::from(!yes));
             }
             Code::Add => {
                 let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Add))?;

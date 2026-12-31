@@ -7,6 +7,16 @@ use crate::{error::CompileError, parser::AST};
 pub type Function = usize;
 pub type Address = usize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 #[derive(Debug)]
 pub enum Code {
     Call,
@@ -19,6 +29,7 @@ pub enum Code {
     Store,
     Deref,
 
+    Compare(Comparison),
     Add,
     Mul,
     Sub,
@@ -38,6 +49,7 @@ impl fmt::Display for Code {
             Code::Store => write!(f, "store"),
             Code::Deref => write!(f, "deref"),
 
+            Code::Compare(op) => write!(f, "compare {op:?}"),
             Code::Add => write!(f, "add"),
             Code::Mul => write!(f, "mul"),
             Code::Sub => write!(f, "sub"),
@@ -92,6 +104,7 @@ impl fmt::Display for ByteCode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Builtin {
+    Compare(Comparison),
     Add,
     Mul,
     Sub,
@@ -100,6 +113,12 @@ enum Builtin {
 
 fn builtin_operation(name: &str) -> Option<Builtin> {
     Some(match name {
+        "==" => Builtin::Compare(Comparison::Eq),
+        "!=" => Builtin::Compare(Comparison::Ne),
+        "<" => Builtin::Compare(Comparison::Lt),
+        "<=" => Builtin::Compare(Comparison::Le),
+        ">" => Builtin::Compare(Comparison::Gt),
+        ">=" => Builtin::Compare(Comparison::Ge),
         "+" => Builtin::Add,
         "*" => Builtin::Mul,
         "-" => Builtin::Sub,
