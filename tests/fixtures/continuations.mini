@@ -1,0 +1,17 @@
+true = (() |)
+false = (| ())
+if = bool ->
+    t ->
+    f ->
+    (() -> t, () -> f) bool
+
+add =
+    x -> y -> {
+        x
+        + // continue across the comment
+        y *
+            2
+    }
+
+print (if true (add 2 20) 0)
+print (if false 0 (add 5 1))

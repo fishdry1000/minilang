@@ -142,8 +142,14 @@ impl Parser {
         self.tokens.get(self.position)
     }
 
-    fn peek_next(&self) -> Option<&Token> {
-        self.tokens.get(self.position + 1)
+    // The lexer coalesces blank lines, comments and CRLF into one separator.
+    fn after_newline(&self, position: usize) -> usize {
+        position
+            + usize::from(
+                self.tokens
+                    .get(position)
+                    .is_some_and(|t| t.value == TokenKind::Newline),
+            )
     }
 
     fn parse_sequence(
@@ -183,7 +189,10 @@ impl Parser {
         let mut items = Vec::new();
         let mut span = None;
 
-        while let Some(token) = self.peek().filter(|token| token.value == TokenKind::Comma) {
+        while let Some(token) = self
+            .peek()
+            .filter(|token| matches!(token.value, TokenKind::Comma | TokenKind::Newline))
+        {
             let delimiter_span = token.span.clone();
             let Some(left) = current.take() else {
                 return Err(ParserError::MissingTupleMember(delimiter_span));
@@ -259,12 +268,14 @@ impl Parser {
         let mut left = self.parse_atom()?;
 
         loop {
-            if let Some(Sugar { combine, priority }) = self.peek_infix() {
+            if let Some((Sugar { combine, priority }, operator_pos, rhs_pos)) = self.peek_infix() {
                 if priority < min_precedence {
                     break;
                 }
 
+                self.position = operator_pos;
                 let operator = self.parse_atom()?;
+                self.position = rhs_pos;
                 let right_precedence = match combine {
                     Combine::Left => priority + 1,
                     Combine::Right => priority,
@@ -302,20 +313,16 @@ impl Parser {
         Ok(left)
     }
 
-    fn peek_infix(&self) -> Option<Sugar> {
-        let Token {
-            value: TokenKind::Const(Const::Name(name)),
-            ..
-        } = self.peek()?
-        else {
+    // Look across newlines only when both operands exist. Commit to the
+    // continuation after the caller has checked precedence.
+    fn peek_infix(&self) -> Option<(Sugar, usize, usize)> {
+        let operator = self.after_newline(self.position);
+        let TokenKind::Const(Const::Name(name)) = &self.tokens.get(operator)?.value else {
             return None;
         };
-        let Sugar { combine, priority } = sugar(name)?;
-        if !self.peek_next().is_some_and(is_atom) {
-            return None;
-        }
-
-        Some(Sugar { combine, priority })
+        let sugar = sugar(name)?;
+        let rhs = self.after_newline(operator + 1);
+        is_atom(self.tokens.get(rhs)?).then_some((sugar, operator, rhs))
     }
 
     fn parse_atom(&mut self) -> Result<AST, ParserError> {
@@ -475,6 +482,39 @@ mod tests {
             parse_source("* (a, b)"),
             call(name("*"), tuple(vec![name("a"), name("b")])),
         );
+    }
+
+    #[test]
+    fn infix_continuations_keep_precedence_and_associativity() {
+        for op in [
+            "=", ":", "->", "||", "&&", "==", "!=", "<", "<=", ">", ">=", "&", "+", "-", "*", "/",
+            "%", "^",
+        ] {
+            for (left, right) in [("\n", " "), (" ", "\n"), ("\n", "\n")] {
+                let source = format!("a{left}{op}{right}b");
+                assert_eq!(
+                    parse_source(&source),
+                    parse_source(&format!("a {op} b")),
+                    "{source:?}"
+                );
+            }
+        }
+        for (source, expected) in [
+            (
+                "add =\nx ->\ny ->\nx + y\nadd 1 2",
+                "add = x -> y -> x + y, add 1 2",
+            ),
+            ("{a * b\n+ c *\nd\n- e}", "{a * b + c * d - e}"),
+            ("a // left\r\n\r\n + // right\r\n// comment\r\nb", "a + b"),
+            ("a ^\nb\n^ c", "a ^ (b ^ c)"),
+            ("f = +\nprint 1", "f = +, print 1"),
+            ("a,\n+ (b,c)", "a, + (b,c)"),
+            ("a +,\nb", "a +, b"),
+            ("a\n+\n", "a, +"),
+            ("a\n| b", "a, | b"),
+        ] {
+            assert_eq!(parse_source(source), parse_source(expected), "{source:?}");
+        }
     }
 
     #[test]

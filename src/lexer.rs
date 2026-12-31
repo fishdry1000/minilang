@@ -11,6 +11,7 @@ pub enum TokenKind {
     BlockOpen,
     BlockClose,
     Comma,
+    Newline,
     Pipe,
     Const(Const),
 }
@@ -135,10 +136,13 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
                     if matches!(c, '\n' | '\r')
                         && delimiters.last() != Some(&OPEN_CHAR)
                         && eater.result.last().is_some_and(|t| {
-                            !matches!(t.value, TokenKind::BlockOpen | TokenKind::Comma)
+                            !matches!(
+                                t.value,
+                                TokenKind::BlockOpen | TokenKind::Comma | TokenKind::Newline
+                            )
                         })
                     {
-                        eater.push::<()>(|_| Ok(TokenKind::Comma)).unwrap();
+                        eater.push::<()>(|_| Ok(TokenKind::Newline)).unwrap();
                     }
                     eater.reset();
                 } else if matches!(c, OPEN_CHAR | CLOSE_CHAR | '{' | '}') {
@@ -265,7 +269,7 @@ mod tests {
         let output = vec![
             name("a"),
             name("b"),
-            TokenKind::Comma,
+            TokenKind::Newline,
             name("c"),
             name("d"),
             int(33),
@@ -279,7 +283,7 @@ mod tests {
             name("."),
             name("xxxxxx"),
             name("?"),
-            TokenKind::Comma,
+            TokenKind::Newline,
             name("x0"),
             name("."),
             int(14),
@@ -321,7 +325,12 @@ mod tests {
         let output = vec![name("aa"), name("bb"), name("."), name("c")];
         assert_eq!(get_token_kind(input), output);
         let input = "aa///comment\nbb//another\n//->.?";
-        let output = vec![name("aa"), TokenKind::Comma, name("bb"), TokenKind::Comma];
+        let output = vec![
+            name("aa"),
+            TokenKind::Newline,
+            name("bb"),
+            TokenKind::Newline,
+        ];
         assert_eq!(get_token_kind(input), output);
         let input = "//only\n//comment";
         let output = vec![];

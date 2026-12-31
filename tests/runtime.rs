@@ -74,3 +74,8 @@ fn sharing_type_results_preserves_runtime_calls() {
         "1\n2\n2\n3\n3\n42\n",
     );
 }
+
+#[test]
+fn infix_continuations_work_in_files_and_blocks() {
+    assert_stdout(run("tests/fixtures/continuations.mini").unwrap(), "42\n7\n");
+}
