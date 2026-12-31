@@ -1,0 +1,7 @@
+main =
+    print 100;
+    read >>= x ->
+    read >>= y ->
+    print (x + y)
+
+main

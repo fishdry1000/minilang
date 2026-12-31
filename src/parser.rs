@@ -60,11 +60,7 @@ fn sugar(name: &str) -> Option<Sugar> {
             combine: Combine::Right,
             priority: 1,
         },
-        "->" => Sugar {
-            combine: Combine::Right,
-            priority: 2,
-        },
-        ";" => Sugar {
+        "->" | ">>=" | ";" => Sugar {
             combine: Combine::Right,
             priority: 3,
         },
@@ -101,7 +97,7 @@ fn sugar(name: &str) -> Option<Sugar> {
 }
 
 // { a, b, c } = (| | x -> x) (a, b, c). The parameter is local to the selector.
-fn desugar_block(mut items: Vec<AST>, span: Range<usize>) -> AST {
+pub(crate) fn desugar_block(mut items: Vec<AST>, span: Range<usize>) -> AST {
     let len = items.len();
     let node = |value| AST {
         value,
@@ -491,8 +487,8 @@ mod tests {
     #[test]
     fn infix_continuations_keep_precedence_and_associativity() {
         for op in [
-            "=", ":", "->", ";", "||", "&&", "==", "!=", "<", "<=", ">", ">=", "&", "+", "-", "*",
-            "/", "%", "^",
+            "=", ":", "->", ">>=", ";", "||", "&&", "==", "!=", "<", "<=", ">", ">=", "&", "+",
+            "-", "*", "/", "%", "^",
         ] {
             for (left, right) in [("\n", " "), (" ", "\n"), ("\n", "\n")] {
                 let source = format!("a{left}{op}{right}b");

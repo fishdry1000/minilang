@@ -97,7 +97,7 @@ fn only_demanded_expressions_run() {
     for source in [
         "unused = read, print 1, print 42",
         "ignore = x -> 42, print (ignore (1 / 0))",
-        "ignore = () -> 42, print (ignore (print 1))",
+        "ignore = () -> 42, print (ignore ((x -> ()) (1 / 0)))",
         "((a, b), c) = ((42, read), read), print a",
         "print ((x -> 42, x -> read) (read |))",
         "print (((x -> x) |) (42, read))",
@@ -107,27 +107,27 @@ fn only_demanded_expressions_run() {
     ] {
         assert_stdout(run_source(source, ""), "42\n");
     }
-    assert_stdout(run_source("(print 1, read)", ""), "");
+    assert_stdout(run_source("pure (print 1, read)", ""), "");
 }
 
 #[test]
 fn input_is_shared_by_binding_argument_and_capture() {
     for source in [
-        "x = read, print (x + x)",
-        "double = x -> x + x, print (double read)",
-        "x = read, f = () -> x, print (f() + f())",
-        "pair = x -> (x, x), (a, b) = pair read, print (a + b)",
+        "read >>= x -> print (x + x)",
+        "double = x -> x + x, read >>= x -> print (double x)",
+        "read >>= x -> { f = () -> x, print (f() + f()) }",
+        "pair = x -> (x, x), read >>= n -> { (a, b) = pair n, print (a + b) }",
     ] {
         assert_stdout(run_source(source, "21\n"), "42\n");
     }
 }
 
 #[test]
-fn independent_reads_follow_demand_order() {
+fn reusing_an_input_action_reads_again() {
     for source in [
-        "print (read - read)",
-        "a = read, b = read, print (b - a)",
-        "f = () -> read, print (f() - f())",
+        "read >>= a -> read >>= b -> print (a - b)",
+        "r = read, r >>= a -> r >>= b -> print (a - b)",
+        "f = () -> read, f() >>= a -> f() >>= b -> print (a - b)",
     ] {
         assert_stdout(run_source(source, "40\n-2\n"), "42\n");
     }
@@ -136,8 +136,8 @@ fn independent_reads_follow_demand_order() {
 #[test]
 fn demand_errors_are_reported() {
     for (source, input, error) in [
-        ("print read", "", "end of input"),
-        ("print read", "abc\n", "expected an integer"),
+        ("read", "", "end of input"),
+        ("read >>= print", "abc\n", "expected an integer"),
         ("x = x + 1, print x", "", "cyclic demand"),
         ("print (1 / 0)", "", "division by zero"),
         ("read ()", "", "mismatched type"),
@@ -151,26 +151,83 @@ fn demand_errors_are_reported() {
 
 #[test]
 fn sequence_orders_effects_and_returns_the_right_value() {
-    let source = "trace = x -> print x; x + 1
+    let source = "trace = x -> print x; pure (x + 1)
         print 1; // continue
-        print { print 2
-            ; trace 3 };
-        print read";
+        { print 2
+            ; trace 3 } >>= n ->
+        print n;
+        read
+            >>= print";
     assert_stdout(run_source(source, "5\n"), "1\n2\n3\n4\n5\n");
 }
 
 #[test]
-fn sequence_is_lazy_shared_and_only_forces_the_outer_value() {
+fn shared_actions_replay_but_unused_actions_stay_lazy() {
     let source = "unused = print 0; read
-        x = print 1; 21
-        (print 2, read);print (x + x)";
-    assert_stdout(run_source(source, ""), "1\n42\n");
+        p = print 1
+        p;p;p;
+        pure (print 2, read)";
+    assert_stdout(run_source(source, ""), "1\n1\n1\n");
+    assert_stdout(run_source("pure (1 / 0)", ""), "");
+    assert_stdout(run_source("pure (print 7) >>= x -> x;x", ""), "7\n7\n");
+    assert_stdout(run_source("r = read, r;r;r >>= print", "1\n2\n3\n"), "3\n");
 }
 
 #[test]
 fn sequence_can_be_passed_as_a_polymorphic_function() {
     let source = "seq = (;)
-        f = seq (print 1, x -> x)
-        print (f (seq (2, 42)))";
+        seq (print 1, pure (x -> x)) >>= f ->
+        seq (pure 2, print (f 42))";
     assert_stdout(run_source(source, ""), "1\n42\n");
+}
+
+#[test]
+fn entry_interprets_structural_actions_and_checks_the_whole_chain() {
+    assert_stdout(
+        run_source("(| (1, (| | (x -> (| (x, (() | |)) |)))) |)", "2\n"),
+        "1\n2\n",
+    );
+    for source in [
+        "42",
+        "(1 |)",
+        "(| 1 |)",
+        "(| | 1)",
+        "print read",
+        "print 1.25",
+        "read + 1",
+        "print 1; 2",
+        "print 1; read >>= x -> x + 1",
+        "print 1; read >>= x -> print (x 2)",
+    ] {
+        let output = run_source(source, "");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{source}"
+        );
+        assert!(
+            stderr.contains("expected an IO action") || stderr.contains("mismatched type"),
+            "{source}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn input_continuations_can_return_multiple_actions() {
+    let source = "main =
+        print 100;
+        read >>= x ->
+        read >>= y ->
+        print (x + y);
+        print (x - y)
+        main";
+    assert_stdout(run_source(source, "40\n2\n"), "100\n42\n38\n");
+}
+
+#[test]
+fn recursive_io_reuses_the_input_action_until_eof() {
+    let output = run_source("echo = read >>= x -> print x; echo, echo", "10\n20\n");
+    assert_eq!(output.stdout, b"10\n20\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("end of input"));
 }

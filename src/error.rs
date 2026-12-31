@@ -38,6 +38,8 @@ pub enum ParserError {
 
 #[derive(Debug, Error)]
 pub enum CompileError {
+    #[error("expected an IO action at program entry or after an IO step (use pure for a value)")]
+    ExpectedIo,
     #[error("cannot resolve call outside a function signature")]
     UnresolvedCall,
     #[error("call constraint resolution limit exceeded")]
@@ -56,13 +58,15 @@ pub enum CompileError {
 
 #[derive(Debug, Error)]
 pub enum VMError {
+    #[error("invalid IO action")]
+    InvalidIo,
     #[error("cyclic demand while evaluating a lazy value")]
     CyclicDemand,
     #[error("read expected an integer, reached end of input")]
     EndOfInput,
     #[error("read expected an integer: {0}")]
     InvalidInput(#[from] std::num::ParseIntError),
-    #[error("read failed: {0}")]
+    #[error("I/O failed: {0}")]
     Input(#[from] std::io::Error),
     #[error("division by zero")]
     DivisionByZero,

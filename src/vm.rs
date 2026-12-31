@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+};
 
 use crate::{
     compiler::{Address, ByteCode, Code, Function, NEXT_ADDRESS},
@@ -10,7 +13,6 @@ type Slot = u64;
 // References point either to a ready heap word or to a pending computation.
 // Tuple fields and captured variables always hold references.
 enum Thunk {
-    Read,
     Alias(Slot),
     Project(Slot, usize),
     Call { callee: Slot, argument: Slot },
@@ -25,6 +27,9 @@ enum Work<'a> {
     Apply,
     Select(usize),
     Update(Address),
+    Interpret,
+    OutputPair,
+    Print(Slot),
 }
 
 pub fn run(code: &ByteCode) -> Result<(), VMError> {
@@ -34,7 +39,7 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
             .map(Vec::as_slice)
             .ok_or(VMError::NoSuchFunction(id))
     };
-    let mut work = vec![Work::Run(function(0)?)];
+    let mut work = vec![Work::Interpret, Work::Run(function(0)?)];
     let mut stack: Vec<Slot> = Vec::new();
     let mut heap = vec![0u64];
     let mut pending = HashMap::new();
@@ -46,6 +51,50 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
                     work.push(Work::Run(rest));
                 }
                 c
+            }
+            // Only the entry driver performs effects. Force caches descriptions,
+            // so revisiting an action still executes it each time.
+            Work::Interpret => {
+                let base = stack.pop().ok_or(VMError::InvalidIo)? as Address;
+                let [_, tag, payload, ..] = heap.get(base..).ok_or(VMError::InvalidIo)? else {
+                    return Err(VMError::InvalidIo);
+                };
+                let payload = *payload;
+                match tag {
+                    0 => return Ok(()),
+                    1 => {
+                        stack.push(payload);
+                        work.extend([Work::OutputPair, Work::Force]);
+                    }
+                    2 => {
+                        let mut line = String::new();
+                        if io::stdin().read_line(&mut line)? == 0 {
+                            return Err(VMError::EndOfInput);
+                        }
+                        let value = line.trim().parse::<i64>()? as Slot;
+                        let argument = allocate_slot(&mut heap, value);
+                        stack.extend([argument as Slot, payload]);
+                        work.extend([Work::Interpret, Work::Force, Work::Apply, Work::Force]);
+                    }
+                    _ => return Err(VMError::InvalidIo),
+                }
+                continue;
+            }
+            Work::OutputPair => {
+                let base = stack.pop().ok_or(VMError::InvalidIo)? as Address;
+                let [_, number, next, ..] = heap.get(base..).ok_or(VMError::InvalidIo)? else {
+                    return Err(VMError::InvalidIo);
+                };
+                stack.push(*number);
+                work.extend([Work::Print(*next), Work::Force]);
+                continue;
+            }
+            Work::Print(next) => {
+                let n = stack.pop().ok_or(VMError::InvalidIo)? as i64;
+                writeln!(io::stdout(), "{n}")?;
+                stack.push(next);
+                work.extend([Work::Interpret, Work::Force]);
+                continue;
             }
             Work::Force => {
                 let address = stack.pop().ok_or(VMError::EmptyStack(Code::Force))? as Address;
@@ -60,13 +109,6 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
                 work.push(Work::Update(address));
                 match std::mem::replace(thunk, Thunk::Evaluating) {
                     Thunk::Evaluating => return Err(VMError::CyclicDemand),
-                    Thunk::Read => {
-                        let mut line = String::new();
-                        if std::io::stdin().read_line(&mut line)? == 0 {
-                            return Err(VMError::EndOfInput);
-                        }
-                        stack.push(line.trim().parse::<i64>()? as Slot);
-                    }
                     Thunk::Alias(target) => {
                         stack.push(target);
                         work.push(Work::Force);
@@ -102,9 +144,6 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
         };
         match c {
             Code::Force => work.push(Work::Force),
-            Code::Drop => {
-                stack.pop().ok_or(VMError::EmptyStack(Code::Drop))?;
-            }
             Code::Swap => {
                 let len = stack.len();
                 if len < 2 {
@@ -117,9 +156,8 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
                 let target = stack.pop().ok_or(VMError::EmptyStack(Code::Alias))?;
                 pending.insert(address, Thunk::Alias(target));
             }
-            Code::DelayRead | Code::DelayCall | Code::Project => {
+            Code::DelayCall | Code::Project => {
                 let thunk = match c {
-                    Code::DelayRead => Thunk::Read,
                     Code::DelayCall => Thunk::Call {
                         callee: stack.pop().ok_or(VMError::EmptyStack(Code::DelayCall))?,
                         argument: stack.pop().ok_or(VMError::EmptyStack(Code::DelayCall))?,
@@ -131,11 +169,7 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
                     }
                     _ => unreachable!(),
                 };
-                let address = heap[NEXT_ADDRESS] as Address;
-                heap[NEXT_ADDRESS] += 1;
-                if address >= heap.len() {
-                    heap.resize(address + 1, 0);
-                }
+                let address = allocate_slot(&mut heap, 0);
                 pending.insert(address, thunk);
                 stack.push(address as Slot);
             }
@@ -160,14 +194,6 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
                 let address = stack.last_mut().ok_or(VMError::EmptyStack(Code::Deref))?;
                 let slot = *address as Address;
                 *address = *heap.get(slot).ok_or(VMError::AddressOutOfBound(slot))?;
-            }
-            Code::Print => {
-                let num = stack.pop().ok_or(VMError::EmptyStack(Code::Print))? as i64;
-                println!("{num}")
-            }
-            Code::PrintFloat => {
-                let num = f64::from_bits(stack.pop().ok_or(VMError::EmptyStack(Code::PrintFloat))?);
-                println!("{num}")
             }
             Code::Add => {
                 let rhs = stack.pop().ok_or(VMError::EmptyStack(Code::Add))?;
@@ -195,4 +221,14 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
         };
     }
     Ok(())
+}
+
+fn allocate_slot(heap: &mut Vec<Slot>, value: Slot) -> Address {
+    let address = heap[NEXT_ADDRESS] as Address;
+    heap[NEXT_ADDRESS] += 1;
+    if address >= heap.len() {
+        heap.resize(address + 1, 0);
+    }
+    heap[address] = value;
+    address
 }

@@ -386,6 +386,8 @@ fn match_nodes(a: &TypeNode, b: &TypeNode) -> Option<Equations> {
 }
 
 impl Unifier {
+    const CALL_BUDGET: usize = 10_000;
+
     fn new_type(&mut self) -> TypeId {
         let id = TypeId::Var(self.next_id);
         self.next_id += 1;
@@ -676,7 +678,7 @@ impl Unifier {
     fn solve_calls(&mut self, start: usize) -> Result<(), CompileError> {
         // Self-application can repeatedly instantiate the same scheme with
         // fresh variables. Allow independent calls their own expansion budget.
-        let mut budget = 10_000 + (self.calls.len() - start) * 2;
+        let mut budget = Self::CALL_BUDGET + (self.calls.len() - start) * 2;
         self.solve_pending(start, &mut budget)
     }
 
@@ -1154,6 +1156,56 @@ impl LoweredASTManager {
         Ok(this)
     }
 
+    // Union types retain their selected slot. Follow the actual path of the
+    // program, instantiating each input continuation at Int without running it.
+    pub(super) fn check_io(&mut self) -> Result<(), CompileError> {
+        let mut action = self.get_type(self.root);
+        let mut visited = HashSet::new();
+        let u = &mut self.unifier;
+        let mut budget = Unifier::CALL_BUDGET;
+        loop {
+            let root = u.head.find(&action);
+            if !visited.insert(root) {
+                return Ok(());
+            }
+            let Some(TypeNode::Union {
+                index,
+                len: 3,
+                payload,
+            }) = u.head.get(&root).cloned()
+            else {
+                return Err(CompileError::ExpectedIo);
+            };
+            match index {
+                0 => return Ok(()),
+                1 => {
+                    let Some(TypeNode::Tuple(fields)) = u.head.get(&payload).cloned() else {
+                        return Err(CompileError::ExpectedIo);
+                    };
+                    let [number, next] = fields.as_slice() else {
+                        return Err(CompileError::ExpectedIo);
+                    };
+                    u.equal(*number, TypeId::Int)?;
+                    action = *next;
+                }
+                2 => {
+                    action = u.new_type();
+                    u.calls.push(Call {
+                        callee: payload,
+                        argument: TypeId::Int,
+                        result: action,
+                        repeat: 1,
+                    });
+                }
+                _ => unreachable!(),
+            }
+            u.solve_pending(0, &mut budget)?;
+            if !u.calls.is_empty() {
+                return Err(CompileError::UnresolvedCall);
+            }
+        }
+    }
+
     fn new_node(&mut self, kind: LoweredASTKind) -> Result<ASTId, CompileError> {
         let id = ASTId(self.nodes.len());
         let ty = self.new_type();
@@ -1192,24 +1244,6 @@ impl LoweredASTManager {
                         to: TypeId::Int,
                     }
                 }
-                Builtin::Sequence => {
-                    let left = self.new_type();
-                    let right = self.new_type();
-                    let pair = self.new_type();
-                    self.unifier.unify(Constraint {
-                        object: pair,
-                        kind: ConstraintKind::Tuple(vec![left, right]),
-                    })?;
-                    ConstraintKind::Arrow {
-                        from: pair,
-                        to: right,
-                    }
-                }
-                Builtin::Read => ConstraintKind::Eq(TypeId::Int),
-                Builtin::Print => ConstraintKind::Arrow {
-                    from: self.new_type(),
-                    to: TypeId::Unit,
-                },
             },
             LoweredASTKind::Tuple(items) => {
                 ConstraintKind::Tuple(items.iter().map(|i| self.get_type(*i)).collect())
@@ -1225,17 +1259,6 @@ impl LoweredASTManager {
             object: ty,
             kind: ck,
         })?;
-        if matches!(
-            kind,
-            LoweredASTKind::Builtin(Builtin::Print | Builtin::Sequence)
-        ) {
-            self.finish_signature(
-                id,
-                self.unifier.calls.len(),
-                self.unifier.closures.len(),
-                Vec::new(),
-            )?;
-        }
         Ok(id)
     }
 
@@ -1580,7 +1603,7 @@ mod tests {
     #[test]
     fn function_values_preserve_signatures_without_a_binding() {
         let prefix = "use = f -> (f 1, f 1.25), make = () -> (x -> x), apply = f -> x -> f x";
-        for value in ["make ()", "print", "apply (x -> x)"] {
+        for value in ["make ()", "x -> (x |)", "apply (x -> x)"] {
             check(&format!("{prefix}, use ({value})")).unwrap();
         }
         mismatch(&format!("{prefix}, (a,b) = use (make ()), b + 1"));

@@ -45,35 +45,22 @@ impl Compiler {
         // The stack contains the argument reference and then the closure base.
         self.store(function, SAVED_BASE);
         self.emit(function, Code::Force);
-        if builtin == Builtin::Print {
-            self.emit(function, Code::Print);
-            self.allocate(function, 0);
-            self.allocate(function, 1);
-        } else {
-            let argument = self.ra.new_address();
-            self.store(function, argument);
-            // Keep both references on the stack across reentrant forces.
-            self.load_field(function, argument, 2);
-            self.load_field(function, argument, 1);
-            self.emit(function, Code::Force);
-            if builtin == Builtin::Sequence {
-                // Discard the forced left value and return the original right reference.
-                self.emit(function, Code::Drop);
-            } else {
-                self.emit(function, Code::Swap);
-                self.emit(function, Code::Force);
-                let operation = match builtin {
-                    Builtin::Add => Code::Add,
-                    Builtin::Mul => Code::Mul,
-                    Builtin::Sub => Code::Sub,
-                    Builtin::Dev => Code::Dev,
-                    _ => unreachable!("expected a binary arithmetic operation"),
-                };
-                self.emit(function, operation);
-                self.allocate(function, 1);
-            }
-        }
-
+        let argument = self.ra.new_address();
+        self.store(function, argument);
+        // Keep both references on the stack across reentrant forces.
+        self.load_field(function, argument, 2);
+        self.load_field(function, argument, 1);
+        self.emit(function, Code::Force);
+        self.emit(function, Code::Swap);
+        self.emit(function, Code::Force);
+        let operation = match builtin {
+            Builtin::Add => Code::Add,
+            Builtin::Mul => Code::Mul,
+            Builtin::Sub => Code::Sub,
+            Builtin::Dev => Code::Dev,
+        };
+        self.emit(function, operation);
+        self.allocate(function, 1);
         self.builtins.insert(builtin, function);
         function
     }
@@ -243,7 +230,6 @@ impl Compiler {
                 let addr = self.get_addr(slot);
                 self.load(function, addr);
             }
-            LoweredASTKind::Builtin(Builtin::Read) => self.emit(function, Code::DelayRead),
             LoweredASTKind::Builtin(builtin) => {
                 let builtin = self.builtin_function(builtin);
                 self.emit_func(function, builtin, &[]);
