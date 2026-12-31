@@ -1,0 +1,6 @@
+id = x -> x
+t = f -> x -> f (f x)
+print (t t t t id 1)
+trace = x -> { print x, x }
+t trace 2
+(trace 3, trace 3)

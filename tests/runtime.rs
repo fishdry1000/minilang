@@ -66,3 +66,11 @@ fn blocks_evaluate_in_order_and_return_the_last_value() {
         "1\n2\n3\n42\n42\n4\n5\n",
     );
 }
+
+#[test]
+fn sharing_type_results_preserves_runtime_calls() {
+    assert_stdout(
+        run("tests/fixtures/call_graph.mini").unwrap(),
+        "1\n2\n2\n3\n3\n",
+    );
+}

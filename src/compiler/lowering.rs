@@ -154,16 +154,81 @@ struct CallSignature {
     blocked_on: HashSet<TypeId>,
 }
 
+impl CallSignature {
+    // Sharing a result is sound only if no independent fresh unknown can
+    // escape the call. Captures are already shared by the callee instance.
+    fn determined_by_input(&self) -> bool {
+        let Some(Some(TypeNode::Arrow { from, .. })) = self.local_types.get(&self.root) else {
+            return false;
+        };
+        self.calls.is_empty()
+            && self.blocked_on.is_empty()
+            && self.local_types.iter().all(|(id, node)| match node {
+                None => id == from,
+                Some(TypeNode::Signature(..)) => false,
+                Some(_) => true,
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Call {
+    // Number of consecutive applications of the same callee.
+    repeat: usize,
     callee: TypeId,
     argument: TypeId,
     result: TypeId,
 }
 
 impl Call {
+    fn compress_paths(
+        calls: &mut Vec<Call>,
+        local: &mut HashSet<TypeId>,
+        parents: &HashMap<TypeId, Vec<TypeId>>,
+    ) {
+        // Only contract private, unbranched paths. No other type or
+        // obligation may observe an intermediate result.
+        if calls.len() < 2 {
+            return;
+        }
+
+        let mut uses = HashMap::new();
+        for c in calls.iter() {
+            for id in [c.callee, c.argument, c.result] {
+                *uses.entry(id).or_insert(0) += 1;
+            }
+        }
+        let mut predecessors = HashMap::new();
+        let mut removed = HashSet::new();
+        for i in 0..calls.len() {
+            let edge = calls[i];
+            let mid = edge.argument;
+            if let Some(&j) = predecessors.get(&(edge.callee, mid))
+                && uses[&mid] == 2
+                && local.contains(&mid)
+                && !parents.contains_key(&mid)
+                && mid != edge.result
+            {
+                let prev: Call = calls[j];
+                if let Some(n) = prev.repeat.checked_add(edge.repeat) {
+                    calls[i].argument = prev.argument;
+                    calls[i].repeat = n;
+                    removed.insert(j);
+                    local.remove(&mid);
+                }
+            }
+            predecessors.insert((edge.callee, edge.result), i);
+        }
+        *calls = std::mem::take(calls)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!removed.contains(&i)).then_some(c))
+            .collect();
+    }
+
     fn remap(self, mut ty: impl FnMut(TypeId) -> TypeId) -> Self {
         Self {
+            repeat: self.repeat,
             callee: ty(self.callee),
             argument: ty(self.argument),
             result: ty(self.result),
@@ -176,6 +241,8 @@ struct OpenSignature {
     scheme: Rc<CallSignature>,
     captures: Vec<(TypeId, TypeId)>,
     root: TypeId,
+    // Intermediate closures whose outgoing calls are already in this scope.
+    expanded: HashSet<TypeId>,
 }
 
 #[derive(Debug, Default)]
@@ -221,6 +288,9 @@ fn match_signatures(
         let Some((a, b)) = pending.pop() else {
             let Some(a) = left_calls.pop() else { break };
             let b = right_calls.pop()?;
+            if a.repeat != b.repeat {
+                return None;
+            }
             pending.extend([
                 (a.callee, b.callee),
                 (a.argument, b.argument),
@@ -238,6 +308,9 @@ fn match_signatures(
         ) {
             let x = left_calls.remove(i);
             let y = right_calls.remove(j);
+            if x.repeat != y.repeat {
+                return None;
+            }
             pending.extend([(x.callee, y.callee), (x.argument, y.argument)]);
         }
         match (left.local_types.get(&a), right.local_types.get(&b)) {
@@ -406,6 +479,7 @@ impl Unifier {
             }
             ConstraintKind::Call { callee, argument } => {
                 self.calls.push(Call {
+                    repeat: 1,
                     callee,
                     argument,
                     result: constraint.object,
@@ -489,6 +563,7 @@ impl Unifier {
             self.simplifying.push(OpenSignature {
                 scheme,
                 captures: env,
+                expanded: HashSet::new(),
                 root,
             });
             self.solve_pending(start, budget)?;
@@ -496,6 +571,21 @@ impl Unifier {
             let active = self.simplifying.pop().unwrap();
             let captures = active.captures.into_iter().map(|(_, id)| id).collect();
             let environment = self.environment(captures);
+            // Keep reachable closures via the result graph. Discarded ones
+            // need a separate check only if we did not traverse them already.
+            let expanded: HashSet<_> = active
+                .expanded
+                .into_iter()
+                .map(|id| self.head.find(&id))
+                .collect();
+            if !expanded.is_empty() {
+                let pending = self.closures.split_off(closure_start);
+                self.closures.extend(
+                    pending
+                        .into_iter()
+                        .filter(|id| !expanded.contains(&self.head.find(id))),
+                );
+            }
             let simplified = self.generalize(root, &environment, &calls, closure_start);
             self.ready = siblings;
             self.watch(id, &simplified);
@@ -570,13 +660,38 @@ impl Unifier {
         })
     }
 
+    // Reusing a fixed point still requires checking the first application.
+    // A signature with residual obligations must be instantiated independently.
+    fn is_fixed_point(&mut self, node: &TypeNode, argument: TypeId) -> bool {
+        match node {
+            TypeNode::Arrow { from, to } => self.head.eq(from, to) || self.head.eq(to, &argument),
+            TypeNode::Signature(scheme, env)
+                if scheme.calls.is_empty() && scheme.blocked_on.is_empty() =>
+            {
+                let Some(Some(TypeNode::Arrow { from, to })) = scheme.local_types.get(&scheme.root)
+                else {
+                    return false;
+                };
+                from == to
+                    || env
+                        .iter()
+                        .any(|(k, v)| k == to && self.head.eq(v, &argument))
+            }
+            _ => false,
+        }
+    }
+
     fn solve_pending(&mut self, start: usize, budget: &mut usize) -> Result<(), CompileError> {
+        // Keep result nodes local to this invocation. Union representatives
+        // distinguish different captures and independently quantified inputs.
+        let mut results = HashMap::new();
         let mut work = self.calls.split_off(start);
         loop {
             self.simplify_ready(budget)?;
             let mut progress = false;
             for call in work.drain(..) {
                 let Call {
+                    repeat,
                     callee,
                     argument,
                     result,
@@ -585,8 +700,50 @@ impl Unifier {
                     self.calls.push(call);
                     continue;
                 };
+                if let TypeNode::Signature(scheme, _) = &node
+                    && scheme.determined_by_input()
+                {
+                    let key = (self.head.find(&callee), self.head.find(&argument), repeat);
+                    if let Some(&previous) = results.get(&key) {
+                        self.equal(result, previous)?;
+                        progress = true;
+                        continue;
+                    }
+                    results.insert(key, result);
+                }
+                let call = if repeat > 1 && self.is_fixed_point(&node, argument) {
+                    Call { repeat: 1, ..call }
+                } else {
+                    call
+                };
+                if call.repeat > 1 {
+                    let dispatch = matches!(&node, TypeNode::Tuple(items) if !items.is_empty())
+                        || matches!(&node, TypeNode::Union { .. });
+                    if dispatch && self.head.get(&argument).is_none() {
+                        self.calls.push(call);
+                        continue;
+                    }
+                    // A single edge represents a path of calls, not an equality
+                    // between its intermediate types. Open only the next step.
+                    let mid = self.new_type();
+                    self.calls.push(Call {
+                        repeat: 1,
+                        result: mid,
+                        ..call
+                    });
+                    self.calls.push(Call {
+                        repeat: repeat - 1,
+                        argument: mid,
+                        ..call
+                    });
+                    progress = true;
+                    continue;
+                }
                 match node {
                     TypeNode::Signature(scheme, env) => {
+                        if let Some(active) = self.simplifying.last_mut() {
+                            active.expanded.insert(callee);
+                        }
                         let before_body = self.calls.len();
                         let instance = self
                             .recursive_instance(&scheme, &env)
@@ -628,6 +785,7 @@ impl Unifier {
                                 },
                             ) if items.len() == len && index < len => {
                                 self.calls.push(Call {
+                                    repeat: 1,
                                     callee: items[index],
                                     argument: payload,
                                     result,
@@ -642,6 +800,7 @@ impl Unifier {
                                 TypeNode::Tuple(items),
                             ) if items.len() == len && index < len => {
                                 self.calls.push(Call {
+                                    repeat: 1,
                                     callee: payload,
                                     argument: items[index],
                                     result,
@@ -680,7 +839,7 @@ impl Unifier {
         closure_start: usize,
     ) -> TypeNode {
         let root = self.head.find(&ty);
-        let calls: Vec<_> = calls
+        let mut calls: Vec<_> = calls
             .iter()
             .map(|c| c.remap(|id| self.head.find(&id)))
             .collect();
@@ -694,7 +853,7 @@ impl Unifier {
         let mut parents: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
         let mut graph = HashMap::new();
         let mut local = HashSet::new();
-        let mut pending = roots.clone();
+        let mut pending = roots;
         for id in self.closures.drain(closure_start..) {
             let id = self.head.find(&id);
             if matches!(self.head.get(&id), Some(TypeNode::Signature(s, _)) if !s.blocked_on.is_empty())
@@ -721,6 +880,7 @@ impl Unifier {
             }
             graph.insert(id, node);
         }
+        Call::compress_paths(&mut calls, &mut local, &parents);
         local.insert(root);
         pending.extend(local.iter().copied());
         while let Some(id) = pending.pop() {
@@ -739,7 +899,10 @@ impl Unifier {
         for node in graph.values().flatten() {
             external.extend(node.children());
         }
-        external.extend(roots);
+        external.insert(root);
+        for call in &calls {
+            external.extend([call.callee, call.argument, call.result]);
+        }
         let env = external.difference(&local).map(|&id| (id, id)).collect();
         let mut blocked_on = HashSet::new();
         for call in &calls {
@@ -1386,6 +1549,41 @@ mod tests {
         check("p = (p, 1), q = (q, 2), loop = a -> loop (x -> p), loop (y -> q)").unwrap();
         mismatch("p = (p, 1), q = (q, 1.25), loop = a -> loop (x -> p), loop (y -> q)");
         check("loop = a -> loop (x -> (p = (p,x), p)), loop (y -> (q = (q,y), q))").unwrap();
+    }
+
+    #[test]
+    fn shared_results_keep_captures_and_inputs_separate() {
+        let prefix = "k = x -> y -> x, a = k 1, b = k 1.25, id = x -> x";
+        check(&format!("{prefix}, (a (), a (), b (), id 1, id 1.25)")).unwrap();
+        mismatch(&format!("{prefix}, (a (), b () + 1)"));
+        mismatch(&format!("{prefix}, (id 1, id 1.25 + 1)"));
+    }
+
+    #[test]
+    fn swapped_recursive_arguments_form_a_cycle() {
+        // Compile only: applying both arguments would diverge at runtime.
+        check("f = x -> y -> f y x, f 1 1.25, f () 1").unwrap();
+        mismatch("f = x -> y -> (x + 1, f y x), f 1 1.25");
+    }
+
+    #[test]
+    fn repeated_calls_preserve_intermediate_types() {
+        let twice = "twice = f -> x -> f (f x)";
+        mismatch(&format!("{twice}, twice (x -> (x + 1, x)) 1"));
+        check(&format!(
+            "{twice}, ((a,b),(c,d)) = twice (x -> (x,x)) 1, a + d"
+        ))
+        .unwrap();
+        check("both = f -> x -> (a = f x, a, f a), (_, (b,c), _) = both (x -> (x,x)) 1, b + c")
+            .unwrap();
+        mismatch("loop = a -> loop (f -> x -> f (f x)), loop (f -> x -> f x)");
+    }
+
+    #[test]
+    fn church_numerals_share_repeated_type_paths() {
+        let prefix = "id = x -> x, t = f -> x -> f (f x), many = t t t t";
+        check(&format!("{prefix}, many id 1 + 1, many id 1.25")).unwrap();
+        mismatch(&format!("{prefix}, many id 1.25 + 1"));
     }
 
     #[test]
