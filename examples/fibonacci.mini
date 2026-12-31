@@ -1,0 +1,10 @@
+// Print the first n Fibonacci numbers, starting at 0.
+// Up to 93 terms fit in signed 64-bit integers.
+fib = (n, a, b) -> if (n > 0) {
+    print a;
+    fib (n - 1, b, a + b)
+} {
+    pure ()
+}
+
+read >>= n -> fib (n, 0, 1)
