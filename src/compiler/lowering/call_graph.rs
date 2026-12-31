@@ -1,6 +1,6 @@
 //! One graph per solver invocation. Type vertices are union-find representatives;
 //! application vertices retain their own identity even when results unify.
-use super::{Call, TypeId};
+use super::{Call, Operation, TypeId};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,11 +27,11 @@ struct Application {
     state: State,
 }
 
-type Key = (TypeId, TypeId, usize);
+type Key = (TypeId, TypeId, Operation);
 
 impl Application {
     fn key(&self) -> Key {
-        (self.call.callee, self.call.argument, self.call.repeat)
+        (self.call.callee, self.call.argument, self.call.op)
     }
 }
 
@@ -154,7 +154,7 @@ mod tests {
 
     fn call(callee: usize, argument: usize, result: usize) -> Call {
         Call {
-            repeat: 1,
+            op: Operation::Apply(1),
             callee: Var(callee),
             argument: Var(argument),
             result: Var(result),

@@ -1,5 +1,5 @@
-true = 0 == 0
-false = 0 != 0
+true = (() |)
+false = (| ())
 if = bool -> t -> f -> (() -> t, () -> f) bool
 
 // IO actions are ordinary unions. Only the program entry interprets them.

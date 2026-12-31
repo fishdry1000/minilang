@@ -301,3 +301,83 @@ fn dynamic_conditions_type_check_both_branches() {
         assert!(stderr.contains("mismatched type"), "{source}: {stderr}");
     }
 }
+
+#[test]
+fn conditional_actions_join_without_changing_the_original_values() {
+    let source = "read >>= n -> {
+        p = print 1
+        (if (n > 0) p (pure ()));
+        (if (n > 0) (print 2; print 3) (print 4));
+        p
+    }";
+    assert_stdout(run_source(source, "1\n"), "1\n2\n3\n1\n");
+    assert_stdout(run_source(source, "0\n"), "4\n1\n");
+}
+
+#[test]
+fn dynamic_unions_dispatch_in_both_directions_and_preserve_static_slots() {
+    let source = "pick = b -> x -> y -> if b x y
+        read >>= n -> {
+            a = (42 |)
+            v = pick (n == 0) a (| 1.25)
+            f = pick (n == 0) ((x -> x + 1) |) (| (x -> x + 2))
+            print ((x -> x, 0) a);
+            print ((x -> x, _ -> 7) v);
+            print (f (10, 20))
+        }";
+    assert_stdout(run_source(source, "0\n"), "42\n42\n11\n");
+    assert_stdout(run_source(source, "1\n"), "42\n7\n22\n");
+    assert_stdout(run_source("print (if true 42 read)", ""), "42\n");
+}
+
+#[test]
+fn nested_choices_check_all_slots_and_join_continuation_results() {
+    let source = "read >>= n -> {
+        v = if (n == 0) (1 | |) (if (n == 1) (| 2 |) (| | 3))
+        print ((x -> x, y -> y, z -> z) v);
+        if (n == 0) (read >>= print) (read >>= x -> pure ())
+    }";
+    for (input, expected) in [
+        ("0\n42\n", "1\n42\n"),
+        ("1\n42\n", "2\n"),
+        ("2\n42\n", "3\n"),
+    ] {
+        assert_stdout(run_source(source, input), expected);
+    }
+}
+
+#[test]
+fn recursive_actions_can_stop_at_a_pure_branch() {
+    let source = "loop = read >>= n -> if (n > 0) (print n; loop) (pure ())
+        loop";
+    assert_stdout(run_source(source, "2\n1\n0\n"), "2\n1\n");
+    let source = "x = (1, x), y = (1, y), z = if (1 < 2) x y, pure z";
+    assert_stdout(run_source(source, ""), "");
+}
+
+#[test]
+fn invalid_runtime_alternatives_fail_before_any_io() {
+    for source in [
+        "f = x -> (if (1 == 1) 1 x) 2, pure f",
+        "x = if (1 < 2) (1 |) (| (x -> x)), f = z -> x z, pure f",
+        "if (1 < 2) (print 1) (| | (x -> 1))",
+        "if (1 < 2) (pure ()) (| 1 |)",
+        "if (1 < 2) (read >>= print) (read >>= x -> print 1.25)",
+        "pure (if (1 < 2) (1 |) (1.25 |))",
+        "pure (if (1 < 2) (1 |) (| 2 |))",
+        "v = if (1 < 2) (1 |) (| 1.25), print ((x -> x, y -> y + 1) v)",
+        "v = if (1 < 2) (1 |) (| 2), print ((x -> x, y -> 1.25) v)",
+        "f = if (1 < 2) ((x -> x) |) (| 2), print (f (1, 2))",
+    ] {
+        let output = run_source(source, "1\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{source}"
+        );
+        assert!(
+            stderr.contains("mismatched type") || stderr.contains("expected an IO action"),
+            "{source}: {stderr}"
+        );
+    }
+}

@@ -57,7 +57,6 @@ pub enum TypeId {
     Var(usize),
     Int,
     Float,
-    Bool,
     Unit,
     Never,
 }
@@ -73,19 +72,9 @@ pub(super) struct LoweredAST {
 enum ConstraintKind {
     Eq(TypeId),
     Tuple(Vec<TypeId>),
-    Union {
-        payload: TypeId,
-        index: usize,
-        len: usize,
-    },
-    Call {
-        callee: TypeId,
-        argument: TypeId,
-    },
-    Arrow {
-        from: TypeId,
-        to: TypeId,
-    },
+    Union(Vec<Option<TypeId>>),
+    Call { callee: TypeId, argument: TypeId },
+    Arrow { from: TypeId, to: TypeId },
 }
 
 #[derive(Debug)]
@@ -100,15 +89,8 @@ enum TypeNode {
     Signature(Rc<CallSignature>, Vec<(TypeId, TypeId)>),
     Scalar(TypeId),
     Tuple(Vec<TypeId>),
-    Union {
-        payload: TypeId,
-        index: usize,
-        len: usize,
-    },
-    Arrow {
-        from: TypeId,
-        to: TypeId,
-    },
+    Union(Vec<Option<TypeId>>),
+    Arrow { from: TypeId, to: TypeId },
 }
 
 impl TypeNode {
@@ -117,7 +99,7 @@ impl TypeNode {
             Self::Signature(_, env) => env.iter().map(|&(_, id)| id).collect(),
             Self::Scalar(_) => Vec::new(),
             Self::Tuple(items) => items.clone(),
-            Self::Union { payload, .. } => vec![*payload],
+            Self::Union(slots) => slots.iter().flatten().copied().collect(),
             Self::Arrow { from, to } => vec![*from, *to],
         }
     }
@@ -130,15 +112,7 @@ impl TypeNode {
             ),
             Self::Scalar(id) => Self::Scalar(*id),
             Self::Tuple(items) => Self::Tuple(items.iter().copied().map(ty).collect()),
-            Self::Union {
-                payload,
-                index,
-                len,
-            } => Self::Union {
-                payload: ty(*payload),
-                index: *index,
-                len: *len,
-            },
+            Self::Union(slots) => Self::Union(slots.iter().map(|slot| slot.map(&mut ty)).collect()),
             Self::Arrow { from, to } => Self::Arrow {
                 from: ty(*from),
                 to: ty(*to),
@@ -183,16 +157,40 @@ impl CallSignature {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Operation {
+    Apply(usize),
+    // The two inputs are branch results, not a function and its parameter.
+    Join,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Call {
-    // Number of consecutive applications of the same callee.
-    repeat: usize,
+    op: Operation,
     callee: TypeId,
     argument: TypeId,
     result: TypeId,
 }
 
 impl Call {
+    fn apply(callee: TypeId, argument: TypeId, result: TypeId) -> Self {
+        Self {
+            op: Operation::Apply(1),
+            callee,
+            argument,
+            result,
+        }
+    }
+
+    fn join(callee: TypeId, argument: TypeId, result: TypeId) -> Self {
+        Self {
+            op: Operation::Join,
+            callee,
+            argument,
+            result,
+        }
+    }
+
     fn compress_paths(
         calls: &mut Vec<Call>,
         local: &mut HashSet<TypeId>,
@@ -214,6 +212,9 @@ impl Call {
         let mut removed = HashSet::new();
         for i in 0..calls.len() {
             let edge = calls[i];
+            let Operation::Apply(count) = edge.op else {
+                continue;
+            };
             let mid = edge.argument;
             if let Some(&j) = predecessors.get(&(edge.callee, mid))
                 && uses[&mid] == 2
@@ -222,9 +223,11 @@ impl Call {
                 && mid != edge.result
             {
                 let prev: Call = calls[j];
-                if let Some(n) = prev.repeat.checked_add(edge.repeat) {
+                if let Operation::Apply(previous) = prev.op
+                    && let Some(n) = previous.checked_add(count)
+                {
                     calls[i].argument = prev.argument;
-                    calls[i].repeat = n;
+                    calls[i].op = Operation::Apply(n);
                     removed.insert(j);
                     local.remove(&mid);
                 }
@@ -240,7 +243,7 @@ impl Call {
 
     fn remap(self, mut ty: impl FnMut(TypeId) -> TypeId) -> Self {
         Self {
-            repeat: self.repeat,
+            op: self.op,
             callee: ty(self.callee),
             argument: ty(self.argument),
             result: ty(self.result),
@@ -324,7 +327,7 @@ fn match_signatures(
         let Some((a, b)) = pending.pop() else {
             let Some(a) = left_calls.pop() else { break };
             let b = right_calls.pop()?;
-            if a.repeat != b.repeat {
+            if a.op != b.op {
                 return None;
             }
             pending.extend([
@@ -344,7 +347,7 @@ fn match_signatures(
         ) {
             let x = left_calls.remove(i);
             let y = right_calls.remove(j);
-            if x.repeat != y.repeat {
+            if x.op != y.op {
                 return None;
             }
             pending.extend([(x.callee, y.callee), (x.argument, y.argument)]);
@@ -382,18 +385,19 @@ fn match_nodes(a: &TypeNode, b: &TypeNode) -> Option<Equations> {
         (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => {
             a.iter().copied().zip(b.iter().copied()).collect()
         }
-        (
-            TypeNode::Union {
-                payload: a,
-                index: index_a,
-                len: len_a,
-            },
-            TypeNode::Union {
-                payload: b,
-                index: index_b,
-                len: len_b,
-            },
-        ) if index_a == index_b && len_a == len_b => vec![(*a, *b)],
+        // Equality preserves the exact set of slots. Only a branch join
+        // may introduce alternatives that weren't present on both sides.
+        (TypeNode::Union(a), TypeNode::Union(b)) if a.len() == b.len() => {
+            let mut equations = Vec::new();
+            for (x, y) in a.iter().zip(b) {
+                match (x, y) {
+                    (Some(x), Some(y)) => equations.push((*x, *y)),
+                    (None, None) => (),
+                    _ => return None,
+                }
+            }
+            equations
+        }
         (
             TypeNode::Arrow {
                 from: from_a,
@@ -448,15 +452,12 @@ impl Unifier {
                     .map(|id| self.tree(id, visiting))
                     .collect(),
             ),
-            TypeNode::Union {
-                payload,
-                index,
-                len,
-            } => TypeTree::Union {
-                payload: Box::new(self.tree(payload, visiting)),
-                index,
-                len,
-            },
+            TypeNode::Union(slots) => TypeTree::Union(
+                slots
+                    .into_iter()
+                    .map(|slot| slot.map(|id| self.tree(id, visiting)))
+                    .collect(),
+            ),
             TypeNode::Arrow { from, to } => TypeTree::Arrow {
                 from: Box::new(self.tree(from, visiting)),
                 to: Box::new(self.tree(to, visiting)),
@@ -501,30 +502,15 @@ impl Unifier {
             ConstraintKind::Tuple(type_ids) => {
                 self.set_head(constraint.object, TypeNode::Tuple(type_ids))?;
             }
-            ConstraintKind::Union {
-                payload,
-                index,
-                len,
-            } => {
-                self.set_head(
-                    constraint.object,
-                    TypeNode::Union {
-                        payload,
-                        index,
-                        len,
-                    },
-                )?;
+            ConstraintKind::Union(slots) => {
+                self.set_head(constraint.object, TypeNode::Union(slots))?
             }
             ConstraintKind::Arrow { from, to } => {
                 self.set_head(constraint.object, TypeNode::Arrow { from, to })?;
             }
             ConstraintKind::Call { callee, argument } => {
-                self.calls.push(Call {
-                    repeat: 1,
-                    callee,
-                    argument,
-                    result: constraint.object,
-                });
+                self.calls
+                    .push(Call::apply(callee, argument, constraint.object));
             }
         }
         Ok(())
@@ -713,16 +699,12 @@ impl Unifier {
     }
 
     fn initialize(&mut self) -> Result<(), CompileError> {
-        for id in [TypeId::Int, TypeId::Float, TypeId::Bool] {
+        for id in [TypeId::Int, TypeId::Float] {
             self.set_head(id, TypeNode::Scalar(id))?;
         }
         self.unify(Constraint {
             object: TypeId::Never,
-            kind: ConstraintKind::Union {
-                payload: TypeId::Never,
-                index: 0,
-                len: 0,
-            },
+            kind: ConstraintKind::Union(Vec::new()),
         })?;
         self.unify(Constraint {
             object: TypeId::Unit,
@@ -803,7 +785,9 @@ impl Unifier {
             .collect();
         let mut seen = HashMap::new();
         let mut current = call.argument;
-        let mut remaining = call.repeat;
+        let Operation::Apply(mut remaining) = call.op else {
+            unreachable!()
+        };
         while remaining > 0 {
             // Same cost as opening the signature and solving its arrow.
             *budget = budget
@@ -832,9 +816,24 @@ impl Unifier {
         self.equal(call.result, current)
     }
 
-    // With the right operand unknown, a tuple may select any slot and a
-    // union always calls its payload. Only reject when all paths are impossible.
+    // With the argument unknown a tuple needs one viable handler, but
+    // every possible payload of a union on the left must be callable.
     fn dispatch_candidates(&mut self, callee: TypeId) -> (bool, HashSet<TypeId>) {
+        let Some(TypeNode::Union(slots)) = self.head.get(&callee).cloned() else {
+            return self.has_candidate(callee);
+        };
+        let mut blockers = HashSet::new();
+        for payload in slots.into_iter().flatten() {
+            let (possible, unknown) = self.has_candidate(payload);
+            if !possible {
+                return (false, HashSet::new());
+            }
+            blockers.extend(unknown);
+        }
+        (true, blockers)
+    }
+
+    fn has_candidate(&mut self, callee: TypeId) -> (bool, HashSet<TypeId>) {
         let mut pending = vec![callee];
         let mut seen = HashSet::new();
         let mut unknown = HashSet::new();
@@ -851,7 +850,7 @@ impl Unifier {
                     return (true, HashSet::new());
                 }
                 Some(TypeNode::Tuple(items)) => pending.extend(items),
-                Some(TypeNode::Union { payload, .. }) => pending.push(*payload),
+                Some(TypeNode::Union(slots)) => pending.extend(slots.iter().flatten()),
                 Some(TypeNode::Scalar(_)) => {}
             }
         }
@@ -869,6 +868,64 @@ impl Unifier {
         outcome
     }
 
+    // Build a separate result graph. Equating either input with the wider
+    // union would change dispatch at unrelated uses of that binding.
+    fn join_nodes(
+        &mut self,
+        call: Call,
+        left: TypeNode,
+        right: TypeNode,
+    ) -> Result<(), CompileError> {
+        let node = match (left, right) {
+            (TypeNode::Union(a), TypeNode::Union(b)) if a.len() == b.len() => TypeNode::Union(
+                a.into_iter()
+                    .zip(b)
+                    .map(|(x, y)| match (x, y) {
+                        (Some(x), Some(y)) => Some(self.join_child(x, y)),
+                        _ => x.or(y),
+                    })
+                    .collect(),
+            ),
+            (TypeNode::Tuple(a), TypeNode::Tuple(b)) if a.len() == b.len() => TypeNode::Tuple(
+                a.into_iter()
+                    .zip(b)
+                    .map(|(x, y)| self.join_child(x, y))
+                    .collect(),
+            ),
+            (TypeNode::Signature(..), TypeNode::Signature(..)) => {
+                // A runtime choice of functions must accept the same input.
+                // Keep both applications polymorphic until that input is known.
+                let root = self.new_type();
+                let from = self.new_type();
+                let to = self.new_type();
+                self.set_head(root, TypeNode::Arrow { from, to })?;
+                let a = self.new_type();
+                let b = self.new_type();
+                let calls = [
+                    Call::apply(call.callee, from, a),
+                    Call::apply(call.argument, from, b),
+                    Call::join(a, b, to),
+                ];
+                let captures = HashSet::from([call.callee, call.argument]);
+                self.generalize(root, &captures, &calls, self.closures.len())
+            }
+            _ => {
+                self.equal(call.callee, call.argument)?;
+                return self.equal(call.result, call.callee);
+            }
+        };
+        self.set_head(call.result, node)
+    }
+
+    fn join_child(&mut self, left: TypeId, right: TypeId) -> TypeId {
+        if self.head.eq(&left, &right) {
+            return left;
+        }
+        let result = self.new_type();
+        self.calls.push(Call::join(left, right, result));
+        result
+    }
+
     fn run_graph(
         &mut self,
         scope: usize,
@@ -884,16 +941,53 @@ impl Unifier {
                 return Ok(());
             };
             let Call {
-                repeat,
+                op,
                 callee,
                 argument,
                 result,
             } = call;
+            let Operation::Apply(repeat) = op else {
+                if callee == argument || callee == result || argument == result {
+                    self.equal(result, callee)?;
+                    self.equal(result, argument)?;
+                    continue;
+                }
+                // Scalars and unit admit no wider result. Propagate these
+                // even if the other branch still depends on a parameter.
+                let fixed = |node: &TypeNode| {
+                    matches!(node, TypeNode::Scalar(_))
+                        || matches!(node, TypeNode::Tuple(items) if items.is_empty())
+                };
+                if self.head.get(&callee).is_some_and(fixed)
+                    || self.head.get(&argument).is_some_and(fixed)
+                {
+                    self.equal(callee, argument)?;
+                    self.equal(result, callee)?;
+                    continue;
+                }
+                let Some(left) = self.head.get(&callee).cloned() else {
+                    self.graphs[scope].defer(id, callee);
+                    continue;
+                };
+                let Some(right) = self.head.get(&argument).cloned() else {
+                    self.graphs[scope].defer(id, argument);
+                    continue;
+                };
+                if let Some(previous) = self.graphs[scope].share(id) {
+                    self.equal(result, previous)?;
+                    continue;
+                }
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or(CompileError::CallResolutionLimit)?;
+                self.join_nodes(call, left, right)?;
+                continue;
+            };
             let Some(node) = self.head.get(&callee).cloned() else {
                 self.graphs[scope].defer(id, callee);
                 continue;
             };
-            if matches!(node, TypeNode::Tuple(_) | TypeNode::Union { .. })
+            if matches!(node, TypeNode::Tuple(_) | TypeNode::Union(_))
                 && self.head.get(&argument).is_none()
             {
                 let (possible, blockers) = self.dispatch_candidates(callee);
@@ -920,11 +1014,14 @@ impl Unifier {
                 continue;
             }
             let call = if repeat > 1 && self.is_fixed_point(&node, argument) {
-                Call { repeat: 1, ..call }
+                Call {
+                    op: Operation::Apply(1),
+                    ..call
+                }
             } else {
                 call
             };
-            if call.repeat > 1 {
+            if matches!(call.op, Operation::Apply(n) if n > 1) {
                 if let TypeNode::Signature(scheme, env) = &node
                     && scheme.has_structural_body()
                     && self.recursive_instance(scheme, env).is_none()
@@ -936,12 +1033,12 @@ impl Unifier {
                 // between its intermediate types. Open only the next step.
                 let mid = self.new_type();
                 self.calls.push(Call {
-                    repeat: 1,
+                    op: Operation::Apply(1),
                     result: mid,
                     ..call
                 });
                 self.calls.push(Call {
-                    repeat: repeat - 1,
+                    op: Operation::Apply(repeat - 1),
                     argument: mid,
                     ..call
                 });
@@ -978,59 +1075,50 @@ impl Unifier {
                         },
                     )));
                 }
-                TypeNode::Tuple(_) | TypeNode::Union { .. } => {
+                TypeNode::Tuple(_) | TypeNode::Union(_) => {
                     let arg = self
                         .head
                         .get(&argument)
                         .cloned()
                         .expect("unknown dispatch was deferred");
-                    match (node, arg) {
-                        // A comparison may select either unit slot at runtime.
-                        // Check both handlers against the same result type.
-                        (TypeNode::Tuple(items), TypeNode::Scalar(TypeId::Bool))
-                            if items.len() == 2 =>
+                    let (items, slots, tuple_first) = match (node, arg) {
+                        (TypeNode::Tuple(items), TypeNode::Union(slots))
+                            if items.len() == slots.len() =>
                         {
-                            for callee in items {
-                                self.calls.push(Call {
-                                    repeat: 1,
-                                    callee,
-                                    argument: TypeId::Unit,
-                                    result,
-                                });
-                            }
+                            (items, slots, true)
                         }
-                        (
-                            TypeNode::Tuple(items),
-                            TypeNode::Union {
-                                payload,
-                                index,
-                                len,
-                            },
-                        ) if items.len() == len && index < len => {
-                            self.calls.push(Call {
-                                repeat: 1,
-                                callee: items[index],
-                                argument: payload,
-                                result,
-                            });
-                        }
-                        (
-                            TypeNode::Union {
-                                payload,
-                                index,
-                                len,
-                            },
-                            TypeNode::Tuple(items),
-                        ) if items.len() == len && index < len => {
-                            self.calls.push(Call {
-                                repeat: 1,
-                                callee: payload,
-                                argument: items[index],
-                                result,
-                            });
+                        (TypeNode::Union(slots), TypeNode::Tuple(items))
+                            if items.len() == slots.len() =>
+                        {
+                            (items, slots, false)
                         }
                         (a, b) => return Err(self.map_err()((a, b))),
+                    };
+                    let mut branches = items
+                        .into_iter()
+                        .zip(slots)
+                        .filter_map(|(item, slot)| {
+                            let payload = slot?;
+                            Some(if tuple_first {
+                                (item, payload)
+                            } else {
+                                (payload, item)
+                            })
+                        })
+                        .peekable();
+                    let (function, input) = branches.next().ok_or(CompileError::UnresolvedCall)?;
+                    let mut merged = if branches.peek().is_none() {
+                        result
+                    } else {
+                        self.new_type()
+                    };
+                    self.calls.push(Call::apply(function, input, merged));
+                    for (function, input) in branches {
+                        let branch = self.new_type();
+                        self.calls.push(Call::apply(function, input, branch));
+                        merged = self.join_child(merged, branch);
                     }
+                    self.equal(result, merged)?;
                 }
                 TypeNode::Scalar(_) => {
                     return Err(self.map_err()((
@@ -1122,6 +1210,14 @@ impl Unifier {
         }
         let mut blocked_on = HashSet::new();
         for call in &calls {
+            if call.op == Operation::Join {
+                for ty in [call.callee, call.argument] {
+                    if !local.contains(&ty) && self.head.get(&ty).is_none() {
+                        blocked_on.insert(ty);
+                    }
+                }
+                continue;
+            }
             let blocker = if self.head.get(&call.callee).is_none() {
                 call.callee
             } else {
@@ -1189,7 +1285,7 @@ impl Unifier {
                 let mut call = call.remap(instance);
                 // Tie direct recursive calls to this invocation. Returning the
                 // function as data must preserve its full signature.
-                if self.head.eq(&call.callee, &callee) {
+                if call.op != Operation::Join && self.head.eq(&call.callee, &callee) {
                     call.callee = root;
                 }
                 self.calls.push(call);
@@ -1211,16 +1307,9 @@ pub(super) struct LoweredASTManager {
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub enum TypeTree {
     Leaf(TypeId),
-    Arrow {
-        from: Box<Self>,
-        to: Box<Self>,
-    },
+    Arrow { from: Box<Self>, to: Box<Self> },
     Tuple(Vec<Self>),
-    Union {
-        payload: Box<Self>,
-        index: usize,
-        len: usize,
-    },
+    Union(Vec<Option<TypeTree>>),
 }
 
 impl LoweredASTManager {
@@ -1235,54 +1324,44 @@ impl LoweredASTManager {
         Ok(this)
     }
 
-    // Union types retain their selected slot. Follow the actual path of the
-    // program, instantiating each input continuation at Int without running it.
+    // Check every reachable action, including all runtime alternatives.
     pub(super) fn check_io(&mut self) -> Result<(), CompileError> {
-        let mut action = self.get_type(self.root);
+        let mut pending = vec![self.get_type(self.root)];
         let mut visited = HashSet::new();
         let u = &mut self.unifier;
         let mut budget = Unifier::CALL_BUDGET;
-        loop {
+        while let Some(action) = pending.pop() {
             let root = u.head.find(&action);
             if !visited.insert(root) {
-                return Ok(());
+                continue;
             }
-            let Some(TypeNode::Union {
-                index,
-                len: 3,
-                payload,
-            }) = u.head.get(&root).cloned()
-            else {
+            let Some(TypeNode::Union(slots)) = u.head.get(&root).cloned() else {
                 return Err(CompileError::ExpectedIo);
             };
-            match index {
-                0 => return Ok(()),
-                1 => {
-                    let Some(TypeNode::Tuple(fields)) = u.head.get(&payload).cloned() else {
-                        return Err(CompileError::ExpectedIo);
-                    };
-                    let [number, next] = fields.as_slice() else {
-                        return Err(CompileError::ExpectedIo);
-                    };
-                    u.equal(*number, TypeId::Int)?;
-                    action = *next;
-                }
-                2 => {
-                    action = u.new_type();
-                    u.calls.push(Call {
-                        callee: payload,
-                        argument: TypeId::Int,
-                        result: action,
-                        repeat: 1,
-                    });
-                }
-                _ => unreachable!(),
+            let [_, output, input] = slots.as_slice() else {
+                return Err(CompileError::ExpectedIo);
+            };
+            if let Some(payload) = output {
+                let Some(TypeNode::Tuple(fields)) = u.head.get(payload).cloned() else {
+                    return Err(CompileError::ExpectedIo);
+                };
+                let [number, next] = fields.as_slice() else {
+                    return Err(CompileError::ExpectedIo);
+                };
+                u.equal(*number, TypeId::Int)?;
+                pending.push(*next);
+            }
+            if let Some(&callee) = input.as_ref() {
+                let result = u.new_type();
+                u.calls.push(Call::apply(callee, TypeId::Int, result));
+                pending.push(result);
             }
             u.solve_pending(0, &mut budget)?;
             if !u.calls.is_empty() {
                 return Err(CompileError::UnresolvedCall);
             }
         }
+        Ok(())
     }
 
     fn new_node(&mut self, kind: LoweredASTKind) -> Result<ASTId, CompileError> {
@@ -1319,18 +1398,23 @@ impl LoweredASTManager {
                     TypeTree::Leaf(TypeId::Int),
                 ])),
                 to: match builtin {
-                    Builtin::Compare(_) => TypeId::Bool,
+                    Builtin::Compare(_) => {
+                        self.new_const_type(TypeTree::Union(vec![
+                            Some(TypeTree::Leaf(TypeId::Unit));
+                            2
+                        ]))
+                    }
                     _ => TypeId::Int,
                 },
             },
             LoweredASTKind::Tuple(items) => {
                 ConstraintKind::Tuple(items.iter().map(|i| self.get_type(*i)).collect())
             }
-            LoweredASTKind::Union { value, index, len } => ConstraintKind::Union {
-                payload: self.get_type(*value),
-                index: *index,
-                len: *len,
-            },
+            LoweredASTKind::Union { value, index, len } => {
+                let mut slots = vec![None; *len];
+                slots[*index] = Some(self.get_type(*value));
+                ConstraintKind::Union(slots)
+            }
             LoweredASTKind::Bind { .. } => ConstraintKind::Eq(TypeId::Unit),
         };
         self.unifier.unify(Constraint {
@@ -1376,23 +1460,15 @@ impl LoweredASTManager {
                     .expect("static type construction must not fail");
                 ty
             }
-            TypeTree::Union {
-                payload,
-                index,
-                len,
-            } => {
+            TypeTree::Union(slots) => {
                 let ty = self.new_type();
-                let payload = self.new_const_type(*payload);
+                let slots = slots
+                    .into_iter()
+                    .map(|slot| slot.map(|tree| self.new_const_type(tree)))
+                    .collect();
                 self.unifier
-                    .unify(Constraint {
-                        object: ty,
-                        kind: ConstraintKind::Union {
-                            payload,
-                            index,
-                            len,
-                        },
-                    })
-                    .expect("static type construction must not fail");
+                    .set_head(ty, TypeNode::Union(slots))
+                    .expect("fresh union");
                 ty
             }
         };
