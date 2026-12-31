@@ -150,6 +150,8 @@ struct CallSignature {
     // Each call copies the local graph and keeps its references to outer types.
     local_types: HashMap<TypeId, Option<TypeNode>>,
     calls: Vec<Call>,
+    // External unknowns that can unblock this signature or a nested one.
+    blocked_on: HashSet<TypeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,11 +171,23 @@ impl Call {
     }
 }
 
+#[derive(Debug)]
+struct OpenSignature {
+    scheme: Rc<CallSignature>,
+    captures: Vec<(TypeId, TypeId)>,
+    root: TypeId,
+}
+
 #[derive(Debug, Default)]
 struct Unifier {
     head: UnionMap<TypeId, TypeNode>,
     next_id: usize,
     calls: Vec<Call>,
+    // Include deferred closure checks even when the body discards their values.
+    closures: Vec<TypeId>,
+    waiting: HashMap<TypeId, Vec<TypeId>>,
+    ready: Vec<TypeId>,
+    simplifying: Vec<OpenSignature>,
 }
 
 type Equations = Vec<(TypeId, TypeId)>;
@@ -351,10 +365,18 @@ impl Unifier {
     fn unify(&mut self, constraint: Constraint) -> Result<(), CompileError> {
         match constraint.kind {
             ConstraintKind::Eq(type_id) => {
+                let from = self.head.find(&constraint.object);
+                let to = self.head.find(&type_id);
                 let equations = self
                     .head
                     .union(&constraint.object, &type_id, solve_type_nodes)
                     .map_err(self.map_err())?;
+                if from != to {
+                    if let Some(ids) = self.waiting.remove(&from) {
+                        self.waiting.entry(to).or_default().extend(ids);
+                    }
+                    self.wake(to);
+                }
                 for (object, type_id) in equations {
                     self.unify(Constraint {
                         object,
@@ -394,10 +416,13 @@ impl Unifier {
     }
 
     fn set_head(&mut self, id: TypeId, node: TypeNode) -> Result<(), CompileError> {
+        self.watch(id, &node);
         let equations = self
             .head
             .insert(&id, node, solve_type_nodes)
             .map_err(self.map_err())?;
+        let root = self.head.find(&id);
+        self.wake(root);
         for (object, type_id) in equations {
             self.unify(Constraint {
                 object,
@@ -405,6 +430,91 @@ impl Unifier {
             })?;
         }
         Ok(())
+    }
+
+    fn wake(&mut self, root: TypeId) {
+        if self.head.get(&root).is_some()
+            && let Some(ids) = self.waiting.remove(&root)
+        {
+            self.ready.extend(ids);
+        }
+    }
+
+    fn watch(&mut self, id: TypeId, node: &TypeNode) {
+        let TypeNode::Signature(scheme, env) = node else {
+            return;
+        };
+        if !scheme.blocked_on.is_empty() {
+            self.closures.push(id);
+        }
+        for &(key, ty) in env {
+            if scheme.blocked_on.contains(&key) {
+                let root = self.head.find(&ty);
+                if self.head.get(&root).is_some() {
+                    self.ready.push(id);
+                } else {
+                    self.waiting.entry(root).or_default().push(id);
+                }
+            }
+        }
+    }
+
+    // Open a private copy, solve all its obligations together, then close over
+    // the same captures. Never specialize the shared signature template.
+    fn simplify_ready(&mut self, budget: &mut usize) -> Result<(), CompileError> {
+        while let Some(id) = self.ready.pop() {
+            let Some(TypeNode::Signature(scheme, env)) = self.head.get(&id).cloned() else {
+                continue;
+            };
+            if !env.iter().any(|(key, ty)| {
+                scheme.blocked_on.contains(key)
+                    && self.head.get(ty).is_some()
+                    && !self.head.eq(ty, &id)
+            }) || self
+                .simplifying
+                .iter()
+                .any(|active| Rc::ptr_eq(&active.scheme, &scheme))
+            {
+                continue;
+            }
+            *budget = budget
+                .checked_sub(1)
+                .ok_or(CompileError::CallResolutionLimit)?;
+            // Siblings may share a template but have different captures. Only
+            // process descendants while the recursion guard is active.
+            let siblings = std::mem::take(&mut self.ready);
+            let closure_start = self.closures.len();
+            let start = self.calls.len();
+            let root = self.instantiate(&scheme, &env, Some(id));
+            self.simplifying.push(OpenSignature {
+                scheme,
+                captures: env,
+                root,
+            });
+            self.solve_pending(start, budget)?;
+            let calls = self.calls.split_off(start);
+            let active = self.simplifying.pop().unwrap();
+            let captures = active.captures.into_iter().map(|(_, id)| id).collect();
+            let environment = self.environment(captures);
+            let simplified = self.generalize(root, &environment, &calls, closure_start);
+            self.ready = siblings;
+            self.watch(id, &simplified);
+            *self.head.get_mut(&id).unwrap() = simplified;
+        }
+        Ok(())
+    }
+
+    fn environment(&mut self, mut pending: Vec<TypeId>) -> HashSet<TypeId> {
+        let mut environment = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            let ty = self.head.find(&ty);
+            if environment.insert(ty)
+                && let Some(node) = self.head.get(&ty)
+            {
+                pending.extend(node.children());
+            }
+        }
+        environment
     }
 
     fn initialize(&mut self) -> Result<(), CompileError> {
@@ -436,11 +546,34 @@ impl Unifier {
     // Solve only obligations created since this scope began. An unknown callee may later be
     // a function, a tuple or a union, so it must not be forced to an arrow.
     fn solve_calls(&mut self, start: usize) -> Result<(), CompileError> {
-        let mut work = self.calls.split_off(start);
         // Self-application can repeatedly instantiate the same scheme with
         // fresh variables. Allow independent calls their own expansion budget.
-        let mut budget = 10_000 + work.len() * 2;
+        let mut budget = 10_000 + (self.calls.len() - start) * 2;
+        self.solve_pending(start, &mut budget)
+    }
+
+    // Curried recursion may revisit an open closure through a fresh copy of
+    // its outer function. The same template alone does not imply the same call.
+    fn recursive_instance(
+        &mut self,
+        scheme: &Rc<CallSignature>,
+        env: &[(TypeId, TypeId)],
+    ) -> Option<TypeId> {
+        self.simplifying.iter().rev().find_map(|active| {
+            (Rc::ptr_eq(&active.scheme, scheme)
+                && active
+                    .captures
+                    .iter()
+                    .zip(env)
+                    .all(|((_, a), (_, b))| self.head.eq(a, b)))
+            .then_some(active.root)
+        })
+    }
+
+    fn solve_pending(&mut self, start: usize, budget: &mut usize) -> Result<(), CompileError> {
+        let mut work = self.calls.split_off(start);
         loop {
+            self.simplify_ready(budget)?;
             let mut progress = false;
             for call in work.drain(..) {
                 let Call {
@@ -454,14 +587,21 @@ impl Unifier {
                 };
                 match node {
                     TypeNode::Signature(scheme, env) => {
-                        let instance = self.instantiate(&scheme, &env, Some(callee));
-                        self.calls.push(Call {
-                            callee: instance,
-                            ..call
-                        });
+                        let before_body = self.calls.len();
+                        let instance = self
+                            .recursive_instance(&scheme, &env)
+                            .unwrap_or_else(|| self.instantiate(&scheme, &env, Some(callee)));
+                        self.calls.insert(
+                            before_body,
+                            Call {
+                                callee: instance,
+                                ..call
+                            },
+                        );
                     }
                     TypeNode::Arrow { from, to } => {
                         self.equal(from, argument)?;
+                        self.simplify_ready(budget)?;
                         self.equal(result, to)?;
                     }
                     TypeNode::Tuple(ref items) if items.is_empty() => {
@@ -521,7 +661,7 @@ impl Unifier {
                     }
                 }
                 progress = true;
-                budget = budget
+                *budget = budget
                     .checked_sub(1)
                     .ok_or(CompileError::CallResolutionLimit)?;
             }
@@ -537,6 +677,7 @@ impl Unifier {
         ty: TypeId,
         environment: &HashSet<TypeId>,
         calls: &[Call],
+        closure_start: usize,
     ) -> TypeNode {
         let root = self.head.find(&ty);
         let calls: Vec<_> = calls
@@ -554,6 +695,13 @@ impl Unifier {
         let mut graph = HashMap::new();
         let mut local = HashSet::new();
         let mut pending = roots.clone();
+        for id in self.closures.drain(closure_start..) {
+            let id = self.head.find(&id);
+            if matches!(self.head.get(&id), Some(TypeNode::Signature(s, _)) if !s.blocked_on.is_empty())
+            {
+                pending.push(id);
+            }
+        }
         while let Some(id) = pending.pop() {
             if environment.contains(&id) || graph.contains_key(&id) {
                 continue;
@@ -593,7 +741,28 @@ impl Unifier {
         }
         external.extend(roots);
         let env = external.difference(&local).map(|&id| (id, id)).collect();
+        let mut blocked_on = HashSet::new();
+        for call in &calls {
+            let blocker = if self.head.get(&call.callee).is_none() {
+                call.callee
+            } else {
+                call.argument
+            };
+            if !local.contains(&blocker) {
+                blocked_on.insert(blocker);
+            }
+        }
+        for node in graph.values().flatten() {
+            if let TypeNode::Signature(inner, env) = node {
+                for &(key, ty) in env {
+                    if inner.blocked_on.contains(&key) && !local.contains(&ty) {
+                        blocked_on.insert(ty);
+                    }
+                }
+            }
+        }
         let scheme = CallSignature {
+            blocked_on,
             root,
             local_types: graph,
             calls,
@@ -729,7 +898,12 @@ impl LoweredASTManager {
             kind: ck,
         })?;
         if matches!(kind, LoweredASTKind::Builtin(Builtin::Print)) {
-            self.finish_signature(id, self.unifier.calls.len(), Vec::new())?;
+            self.finish_signature(
+                id,
+                self.unifier.calls.len(),
+                self.unifier.closures.len(),
+                Vec::new(),
+            )?;
         }
         Ok(id)
     }
@@ -881,6 +1055,7 @@ impl LoweredASTManager {
 
     fn resolve_transform(&mut self, parameter: AST, body: AST) -> Result<ASTId, CompileError> {
         let start = self.unifier.calls.len();
+        let closure_start = self.unifier.closures.len();
         self.scope.into_child();
         let (parameter, body) = {
             let mut bindings = HashMap::new();
@@ -906,7 +1081,7 @@ impl LoweredASTManager {
             body,
             captures,
         })?;
-        self.finish_signature(function, start, captured_types)?;
+        self.finish_signature(function, start, closure_start, captured_types)?;
         Ok(function)
     }
 
@@ -916,22 +1091,15 @@ impl LoweredASTManager {
         &mut self,
         function: ASTId,
         start: usize,
-        mut pending: Vec<TypeId>,
+        closure_start: usize,
+        pending: Vec<TypeId>,
     ) -> Result<(), CompileError> {
         self.unifier.solve_calls(start)?;
         let calls = self.unifier.calls.split_off(start);
-        let mut environment = HashSet::new();
-        while let Some(ty) = pending.pop() {
-            let ty = self.unifier.head.find(&ty);
-            if environment.insert(ty)
-                && let Some(node) = self.unifier.head.get(&ty)
-            {
-                pending.extend(node.children());
-            }
-        }
-        let signature = self
-            .unifier
-            .generalize(self.get_type(function), &environment, &calls);
+        let environment = self.unifier.environment(pending);
+        let signature =
+            self.unifier
+                .generalize(self.get_type(function), &environment, &calls, closure_start);
         let ty = self.new_type();
         self.unifier.set_head(ty, signature)?;
         self.nodes[function.0].ty = ty;
@@ -1099,6 +1267,46 @@ mod tests {
     }
 
     #[test]
+    fn constructing_a_closure_checks_its_captured_calls() {
+        for source in [
+            "make = x -> (() -> x 1), make 1",
+            "apply = f -> x -> f x, apply 1",
+            "make = f -> x -> y -> f y, make 1",
+            "make = f -> (() -> f 1.25), make (x -> x + 1)",
+            "make = f -> (() -> f 1), unused = make 1, ()",
+            "make = f -> {g = () -> f 1, ()}, make 1",
+            "apply = f -> x -> f x, pair = (a,b) -> (apply a, apply b), pair (1, x -> x)",
+            "apply = f -> x -> f x, pair = (a,b) -> (apply a, apply b), pair (x -> x, 1)",
+            "make = f -> (() -> f 1), make (1, 2)",
+            "make = f -> x -> (f x, x + 1), make (() -> ())",
+            "make = f -> x -> (f 1) x, make (a -> 1)",
+            "make = f -> (x -> f x), make ()",
+            "make = f -> (() -> f 1), outer = x -> (make x, x + 1)",
+        ] {
+            mismatch(source);
+        }
+    }
+
+    #[test]
+    fn specialized_closures_preserve_polymorphism_and_residual_calls() {
+        let apply = "apply = f -> x -> f x";
+        check(&format!("{apply}, id = apply (x -> x), id 1, id 1.25")).unwrap();
+        check(&format!(
+            "{apply}, a = apply (x -> x + 1), b = apply (() -> ()), a 1, b ()"
+        ))
+        .unwrap();
+        check(&format!(
+            "{apply}, pick = apply (x -> x, x -> x), pick (| 1)"
+        ))
+        .unwrap();
+        mismatch(&format!("{apply}, pick = apply (x -> x, x -> x), pick 1"));
+        check(&format!(
+            "{apply}, loop = f -> loop (x -> x), loop (apply (y -> y))"
+        ))
+        .unwrap();
+    }
+
+    #[test]
     fn nested_signatures_share_captures_across_calls_but_not_instances() {
         let prefix = "outer = x -> y -> z -> x, a = outer 1, b = outer 1.25";
         check(&format!("{prefix}, a 1 () + a () 1.25")).unwrap();
@@ -1121,6 +1329,7 @@ mod tests {
     #[test]
     fn recursion_shares_one_arrow_only_for_recursive_calls() {
         check("f = x -> f x, f 1, f 1.25").unwrap();
+        check("f = x -> y -> f x y, f 1, f 1.25").unwrap();
         mismatch("f = x -> f (x, x), f 1");
         check("f = x -> (x, f), (_,g) = f 1, g 1.25").unwrap();
     }

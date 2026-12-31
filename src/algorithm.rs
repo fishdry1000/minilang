@@ -47,6 +47,11 @@ impl<T: Hash + Eq + Clone, H> UnionMap<T, H> {
         self.heads.get(&e)
     }
 
+    pub fn get_mut(&mut self, e: &T) -> Option<&mut H> {
+        let e = self.find(e);
+        self.heads.get_mut(&e)
+    }
+
     /// a -> b
     pub fn union<U: Default, E>(
         &mut self,
