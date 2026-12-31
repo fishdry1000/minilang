@@ -1,3 +1,5 @@
+mod call_graph;
+use call_graph::CallGraph;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -249,6 +251,8 @@ struct OpenSignature {
 struct Unifier {
     head: UnionMap<TypeId, TypeNode>,
     next_id: usize,
+    graphs: Vec<CallGraph>,
+    // Staging area for newly constructed calls and generalized residuals.
     calls: Vec<Call>,
     // Include deferred closure checks even when the body discards their values.
     closures: Vec<TypeId>,
@@ -440,11 +444,14 @@ impl Unifier {
             ConstraintKind::Eq(type_id) => {
                 let from = self.head.find(&constraint.object);
                 let to = self.head.find(&type_id);
-                let equations = self
+                let mut equations = self
                     .head
                     .union(&constraint.object, &type_id, solve_type_nodes)
                     .map_err(self.map_err())?;
                 if from != to {
+                    for graph in &mut self.graphs {
+                        equations.extend(graph.merge(from, to));
+                    }
                     if let Some(ids) = self.waiting.remove(&from) {
                         self.waiting.entry(to).or_default().extend(ids);
                     }
@@ -507,10 +514,13 @@ impl Unifier {
     }
 
     fn wake(&mut self, root: TypeId) {
-        if self.head.get(&root).is_some()
-            && let Some(ids) = self.waiting.remove(&root)
-        {
-            self.ready.extend(ids);
+        if self.head.get(&root).is_some() {
+            for graph in &mut self.graphs {
+                graph.wake(root);
+            }
+            if let Some(ids) = self.waiting.remove(&root) {
+                self.ready.extend(ids);
+            }
         }
     }
 
@@ -681,153 +691,198 @@ impl Unifier {
         }
     }
 
+    // With the right operand unknown, a tuple may select any slot and a
+    // union always calls its payload. Only reject when all paths are impossible.
+    fn dispatch_candidates(&mut self, callee: TypeId) -> (bool, HashSet<TypeId>) {
+        let mut pending = vec![callee];
+        let mut seen = HashSet::new();
+        let mut unknown = HashSet::new();
+        while let Some(id) = pending.pop() {
+            let id = self.head.find(&id);
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.head.get(&id) {
+                None => {
+                    unknown.insert(id);
+                }
+                Some(TypeNode::Arrow { .. } | TypeNode::Signature(..)) => {
+                    return (true, HashSet::new());
+                }
+                Some(TypeNode::Tuple(items)) => pending.extend(items),
+                Some(TypeNode::Union { payload, .. }) => pending.push(*payload),
+                Some(TypeNode::Scalar(_)) => {}
+            }
+        }
+        (!unknown.is_empty(), unknown)
+    }
+
     fn solve_pending(&mut self, start: usize, budget: &mut usize) -> Result<(), CompileError> {
-        // Keep result nodes local to this invocation. Union representatives
-        // distinguish different captures and independently quantified inputs.
-        let mut results = HashMap::new();
-        let mut work = self.calls.split_off(start);
+        // Nested signatures have independent sharing tables, but unions of
+        // captured types notify every enclosing graph.
+        let scope = self.graphs.len();
+        self.graphs.push(CallGraph::default());
+        let outcome = self.run_graph(scope, start, budget);
+        let graph = self.graphs.pop().unwrap();
+        self.calls.extend(graph.residual());
+        outcome
+    }
+
+    fn run_graph(
+        &mut self,
+        scope: usize,
+        start: usize,
+        budget: &mut usize,
+    ) -> Result<(), CompileError> {
         loop {
             self.simplify_ready(budget)?;
-            let mut progress = false;
-            for call in work.drain(..) {
-                let Call {
-                    repeat,
-                    callee,
-                    argument,
-                    result,
-                } = call;
-                let Some(node) = self.head.get(&callee).cloned() else {
-                    self.calls.push(call);
-                    continue;
-                };
-                if let TypeNode::Signature(scheme, _) = &node
-                    && scheme.determined_by_input()
-                {
-                    let key = (self.head.find(&callee), self.head.find(&argument), repeat);
-                    if let Some(&previous) = results.get(&key) {
-                        self.equal(result, previous)?;
-                        progress = true;
-                        continue;
-                    }
-                    results.insert(key, result);
-                }
-                let call = if repeat > 1 && self.is_fixed_point(&node, argument) {
-                    Call { repeat: 1, ..call }
-                } else {
-                    call
-                };
-                if call.repeat > 1 {
-                    let dispatch = matches!(&node, TypeNode::Tuple(items) if !items.is_empty())
-                        || matches!(&node, TypeNode::Union { .. });
-                    if dispatch && self.head.get(&argument).is_none() {
-                        self.calls.push(call);
-                        continue;
-                    }
-                    // A single edge represents a path of calls, not an equality
-                    // between its intermediate types. Open only the next step.
-                    let mid = self.new_type();
-                    self.calls.push(Call {
-                        repeat: 1,
-                        result: mid,
-                        ..call
-                    });
-                    self.calls.push(Call {
-                        repeat: repeat - 1,
-                        argument: mid,
-                        ..call
-                    });
-                    progress = true;
-                    continue;
-                }
-                match node {
-                    TypeNode::Signature(scheme, env) => {
-                        if let Some(active) = self.simplifying.last_mut() {
-                            active.expanded.insert(callee);
-                        }
-                        let before_body = self.calls.len();
-                        let instance = self
-                            .recursive_instance(&scheme, &env)
-                            .unwrap_or_else(|| self.instantiate(&scheme, &env, Some(callee)));
-                        self.calls.insert(
-                            before_body,
-                            Call {
-                                callee: instance,
-                                ..call
-                            },
-                        );
-                    }
-                    TypeNode::Arrow { from, to } => {
-                        self.equal(from, argument)?;
-                        self.simplify_ready(budget)?;
-                        self.equal(result, to)?;
-                    }
-                    TypeNode::Tuple(ref items) if items.is_empty() => {
-                        return Err(self.map_err()((
-                            node,
-                            TypeNode::Arrow {
-                                from: argument,
-                                to: result,
-                            },
-                        )));
-                    }
-                    TypeNode::Tuple(_) | TypeNode::Union { .. } => {
-                        let Some(arg) = self.head.get(&argument).cloned() else {
-                            self.calls.push(call);
-                            continue;
-                        };
-                        match (node, arg) {
-                            (
-                                TypeNode::Tuple(items),
-                                TypeNode::Union {
-                                    payload,
-                                    index,
-                                    len,
-                                },
-                            ) if items.len() == len && index < len => {
-                                self.calls.push(Call {
-                                    repeat: 1,
-                                    callee: items[index],
-                                    argument: payload,
-                                    result,
-                                });
-                            }
-                            (
-                                TypeNode::Union {
-                                    payload,
-                                    index,
-                                    len,
-                                },
-                                TypeNode::Tuple(items),
-                            ) if items.len() == len && index < len => {
-                                self.calls.push(Call {
-                                    repeat: 1,
-                                    callee: payload,
-                                    argument: items[index],
-                                    result,
-                                });
-                            }
-                            (a, b) => return Err(self.map_err()((a, b))),
-                        }
-                    }
-                    TypeNode::Scalar(_) => {
-                        return Err(self.map_err()((
-                            node,
-                            TypeNode::Arrow {
-                                from: argument,
-                                to: result,
-                            },
-                        )));
-                    }
-                }
-                progress = true;
-                *budget = budget
-                    .checked_sub(1)
-                    .ok_or(CompileError::CallResolutionLimit)?;
+            for call in self.calls.drain(start..) {
+                self.graphs[scope].add(call.remap(|id| self.head.find(&id)));
             }
-            if !progress {
+            let Some((id, call)) = self.graphs[scope].pop() else {
                 return Ok(());
+            };
+            let Call {
+                repeat,
+                callee,
+                argument,
+                result,
+            } = call;
+            let Some(node) = self.head.get(&callee).cloned() else {
+                self.graphs[scope].defer(id, callee);
+                continue;
+            };
+            if matches!(node, TypeNode::Tuple(_) | TypeNode::Union { .. })
+                && self.head.get(&argument).is_none()
+            {
+                let (possible, blockers) = self.dispatch_candidates(callee);
+                if !possible {
+                    return Err(self.map_err()((
+                        node,
+                        TypeNode::Arrow {
+                            from: argument,
+                            to: result,
+                        },
+                    )));
+                }
+                self.graphs[scope].defer(id, argument);
+                for ty in blockers {
+                    self.graphs[scope].defer(id, ty);
+                }
+                continue;
             }
-            work = self.calls.split_off(start);
+            if let TypeNode::Signature(scheme, _) = &node
+                && scheme.determined_by_input()
+                && let Some(previous) = self.graphs[scope].share(id)
+            {
+                self.equal(result, previous)?;
+                continue;
+            }
+            let call = if repeat > 1 && self.is_fixed_point(&node, argument) {
+                Call { repeat: 1, ..call }
+            } else {
+                call
+            };
+            if call.repeat > 1 {
+                // A single edge represents a path of calls, not an equality
+                // between its intermediate types. Open only the next step.
+                let mid = self.new_type();
+                self.calls.push(Call {
+                    repeat: 1,
+                    result: mid,
+                    ..call
+                });
+                self.calls.push(Call {
+                    repeat: repeat - 1,
+                    argument: mid,
+                    ..call
+                });
+                continue;
+            }
+            match node {
+                TypeNode::Signature(scheme, env) => {
+                    if let Some(active) = self.simplifying.last_mut() {
+                        active.expanded.insert(callee);
+                    }
+                    let before_body = self.calls.len();
+                    let instance = self
+                        .recursive_instance(&scheme, &env)
+                        .unwrap_or_else(|| self.instantiate(&scheme, &env, Some(callee)));
+                    self.calls.insert(
+                        before_body,
+                        Call {
+                            callee: instance,
+                            ..call
+                        },
+                    );
+                }
+                TypeNode::Arrow { from, to } => {
+                    self.equal(from, argument)?;
+                    self.simplify_ready(budget)?;
+                    self.equal(result, to)?;
+                }
+                TypeNode::Tuple(ref items) if items.is_empty() => {
+                    return Err(self.map_err()((
+                        node,
+                        TypeNode::Arrow {
+                            from: argument,
+                            to: result,
+                        },
+                    )));
+                }
+                TypeNode::Tuple(_) | TypeNode::Union { .. } => {
+                    let arg = self
+                        .head
+                        .get(&argument)
+                        .cloned()
+                        .expect("unknown dispatch was deferred");
+                    match (node, arg) {
+                        (
+                            TypeNode::Tuple(items),
+                            TypeNode::Union {
+                                payload,
+                                index,
+                                len,
+                            },
+                        ) if items.len() == len && index < len => {
+                            self.calls.push(Call {
+                                repeat: 1,
+                                callee: items[index],
+                                argument: payload,
+                                result,
+                            });
+                        }
+                        (
+                            TypeNode::Union {
+                                payload,
+                                index,
+                                len,
+                            },
+                            TypeNode::Tuple(items),
+                        ) if items.len() == len && index < len => {
+                            self.calls.push(Call {
+                                repeat: 1,
+                                callee: payload,
+                                argument: items[index],
+                                result,
+                            });
+                        }
+                        (a, b) => return Err(self.map_err()((a, b))),
+                    }
+                }
+                TypeNode::Scalar(_) => {
+                    return Err(self.map_err()((
+                        node,
+                        TypeNode::Arrow {
+                            from: argument,
+                            to: result,
+                        },
+                    )));
+                }
+            }
+            *budget = budget
+                .checked_sub(1)
+                .ok_or(CompileError::CallResolutionLimit)?;
         }
     }
 
@@ -903,12 +958,13 @@ impl Unifier {
         for call in &calls {
             external.extend([call.callee, call.argument, call.result]);
         }
-        let env = external.difference(&local).map(|&id| (id, id)).collect();
         let mut blocked_on = HashSet::new();
         for call in &calls {
             let blocker = if self.head.get(&call.callee).is_none() {
                 call.callee
             } else {
+                let (_, candidates) = self.dispatch_candidates(call.callee);
+                blocked_on.extend(candidates.difference(&local).copied());
                 call.argument
             };
             if !local.contains(&blocker) {
@@ -924,6 +980,10 @@ impl Unifier {
                 }
             }
         }
+        // A captured tuple can hide a blocker below its root. Keep that
+        // dependency explicit so enclosing instances remap and watch it too.
+        external.extend(&blocked_on);
+        let env = external.difference(&local).map(|&id| (id, id)).collect();
         let scheme = CallSignature {
             blocked_on,
             root,
@@ -1598,6 +1658,26 @@ mod tests {
     fn unused_initializers_still_check_transitive_calls() {
         mismatch("bad = f -> (x = f 1, y = x 2, ()), id = a -> a, bad id");
         mismatch("bad = f -> (x = (1, 2) f, ()), bad 1");
+    }
+
+    #[test]
+    fn dispatch_needs_at_least_one_possible_callee() {
+        let apply = "apply = f -> x -> f x";
+        for operand in ["(1, 2)", "(| 1)", "((1, 2), ())", "(| (1, ()))"] {
+            mismatch(&format!("{apply}, apply {operand}"));
+        }
+        check(&format!("{apply}, pick = apply (1, x -> x), pick (| 42)")).unwrap();
+        mismatch(&format!("{apply}, pick = apply (1, x -> x), pick (42 |)"));
+        mismatch("make = f -> x -> (1, f) x, make 1");
+        check("make = f -> x -> (1, f) x, make (x -> x) (| 42)").unwrap();
+    }
+
+    #[test]
+    fn equal_results_do_not_imply_equal_inputs() {
+        let sum = "sum = f -> g -> f 1 + g 1.25";
+        check(&format!("{sum}, sum (i -> i + 1) (x -> 1)")).unwrap();
+        mismatch(&format!("{sum}, sum (i -> i + 1) (x -> x)"));
+        mismatch(&format!("{sum}, sum (() -> 1) (x -> 1)"));
     }
 
     #[test]
