@@ -9,12 +9,7 @@ bind = (io, k) -> (
     receive -> (| | (x -> bind (receive x, k)))
 ) io
 
-// Specialize bind for a constant continuation to avoid expanding higher-order
-// bind constraints when the same action is passed to both sides of then.
-then = (a, b) -> (
-    _ -> b,
-    (n, next) -> (| (n, then (next, b)) |),
-    receive -> (| | (x -> then (receive x, b)))
-) a
+then = (a, b) -> bind (a, _ -> b)
+
 (>>=) = bind
 (;) = then

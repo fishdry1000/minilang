@@ -256,6 +256,28 @@ struct OpenSignature {
     expanded: HashSet<TypeId>,
 }
 
+// Cache only closed templates, never an instantiated arrow or its local variables.
+// Captures can change below an unchanged tuple or signature root during a batch.
+struct Specialization {
+    template: Rc<CallSignature>,
+    dependencies: Vec<(TypeId, Option<TypeNode>)>,
+    simplified: TypeNode,
+}
+
+impl Specialization {
+    fn applies(
+        &self,
+        head: &mut UnionMap<TypeId, TypeNode>,
+        template: &Rc<CallSignature>,
+        closure: TypeId,
+    ) -> bool {
+        Rc::ptr_eq(&self.template, template)
+            && self.dependencies.iter().all(|(ty, node)| {
+                *ty != closure && head.find(ty) == *ty && head.get(ty) == node.as_ref()
+            })
+    }
+}
+
 #[derive(Debug, Default)]
 struct Unifier {
     head: UnionMap<TypeId, TypeNode>,
@@ -565,6 +587,9 @@ impl Unifier {
     // Open a private copy, solve all its obligations together, then close over
     // the same captures. Never specialize the shared signature template.
     fn simplify_ready(&mut self, budget: &mut usize) -> Result<(), CompileError> {
+        // Siblings share the same open recursive signatures and constraint scope.
+        // Nested solves get a separate cache, discarded when their scope closes.
+        let mut cache = HashMap::<_, Specialization>::new();
         while let Some(id) = self.ready.pop() {
             let Some(TypeNode::Signature(scheme, env)) = self.head.get(&id).cloned() else {
                 continue;
@@ -589,49 +614,88 @@ impl Unifier {
             if known.is_empty() {
                 continue;
             }
-            *budget = budget
-                .checked_sub(1)
-                .ok_or(CompileError::CallResolutionLimit)?;
-            // Siblings may share a template but have different captures. Only
-            // process descendants while the recursion guard is active.
-            let siblings = std::mem::take(&mut self.ready);
-            let closure_start = self.closures.len();
-            let start = self.calls.len();
-            let root = self.instantiate(&scheme, &env, Some(id));
-            self.simplifying.push(OpenSignature {
-                scheme,
-                captures: env,
-                expanded: HashSet::new(),
-                root,
-            });
-            self.solve_pending(start, budget)?;
-            let calls = self.calls.split_off(start);
-            let active = self.simplifying.pop().unwrap();
-            let captures = active.captures.into_iter().map(|(_, id)| id).collect();
-            let environment = self.environment(captures);
-            // Keep reachable closures via the result graph. Discarded ones
-            // need a separate check only if we did not traverse them already.
-            let expanded: HashSet<_> = active
-                .expanded
-                .into_iter()
-                .map(|id| self.head.find(&id))
-                .collect();
-            if !expanded.is_empty() {
-                let pending = self.closures.split_off(closure_start);
-                self.closures.extend(
-                    pending
+            let key = (
+                scheme.root,
+                env.iter()
+                    .map(|&(key, ty)| (key, self.head.find(&ty)))
+                    .collect::<Vec<_>>(),
+            );
+            let closure = self.head.find(&id);
+            let simplified = if let Some(entry) = cache.get(&key)
+                && entry.applies(&mut self.head, &scheme, closure)
+            {
+                entry.simplified.clone()
+            } else {
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or(CompileError::CallResolutionLimit)?;
+                let (simplified, environment) = self.specialize(id, scheme.clone(), env, budget)?;
+                if !self.ready.is_empty() && !environment.contains(&self.head.find(&id)) {
+                    let dependencies = environment
                         .into_iter()
-                        .filter(|id| !expanded.contains(&self.head.find(id))),
-                );
-            }
-            let simplified = self.generalize(root, &environment, &calls, closure_start);
-            self.ready = siblings;
-            // Unification can have changed the representatives of known captures.
+                        .map(|ty| (ty, self.head.get(&ty).cloned()))
+                        .collect();
+                    cache.insert(
+                        key,
+                        Specialization {
+                            template: scheme,
+                            dependencies,
+                            simplified: simplified.clone(),
+                        },
+                    );
+                }
+                simplified
+            };
+            // Each closure must still watch its own remaining blockers.
             let observed = known.into_iter().map(|ty| self.head.find(&ty)).collect();
             self.watch(id, &simplified, &observed);
             *self.head.get_mut(&id).unwrap() = simplified;
         }
         Ok(())
+    }
+
+    fn specialize(
+        &mut self,
+        id: TypeId,
+        scheme: Rc<CallSignature>,
+        env: Vec<(TypeId, TypeId)>,
+        budget: &mut usize,
+    ) -> Result<(TypeNode, HashSet<TypeId>), CompileError> {
+        // Siblings may share a template but have different captures. Only
+        // process descendants while the recursion guard is active.
+        let siblings = std::mem::take(&mut self.ready);
+        let closure_start = self.closures.len();
+        let start = self.calls.len();
+        let root = self.instantiate(&scheme, &env, Some(id));
+        self.simplifying.push(OpenSignature {
+            scheme,
+            captures: env,
+            expanded: HashSet::new(),
+            root,
+        });
+        self.solve_pending(start, budget)?;
+        let calls = self.calls.split_off(start);
+        let active = self.simplifying.pop().unwrap();
+        let captures = active.captures.into_iter().map(|(_, id)| id).collect();
+        let environment = self.environment(captures);
+        // Keep reachable closures via the result graph. Discarded ones
+        // need a separate check only if we did not traverse them already.
+        let expanded: HashSet<_> = active
+            .expanded
+            .into_iter()
+            .map(|id| self.head.find(&id))
+            .collect();
+        if !expanded.is_empty() {
+            let pending = self.closures.split_off(closure_start);
+            self.closures.extend(
+                pending
+                    .into_iter()
+                    .filter(|id| !expanded.contains(&self.head.find(id))),
+            );
+        }
+        let simplified = self.generalize(root, &environment, &calls, closure_start);
+        self.ready = siblings;
+        Ok((simplified, environment))
     }
 
     fn environment(&mut self, mut pending: Vec<TypeId>) -> HashSet<TypeId> {
@@ -1832,6 +1896,32 @@ mod tests {
         check(&format!("{prefix}, f (x -> x) (y -> y)")).unwrap();
         mismatch(&format!("{prefix}, f 1"));
         mismatch(&format!("{prefix}, f (x -> x) 1"));
+    }
+
+    #[test]
+    fn equivalent_closure_instances_share_specialization_work() {
+        let prelude = include_str!("../prelude.mini");
+        let mut program = check(&format!("{prelude} pure (print 7) >>= x -> x;x;x;x;x")).unwrap();
+        program.check_io().unwrap();
+        // Leave headroom for changes to the prelude. Without sharing even two
+        // occurrences exhaust the solver budget and create over 40k variables.
+        assert!(program.unifier.next_id < 10_000);
+    }
+
+    #[test]
+    fn shared_specializations_keep_polymorphic_calls_independent() {
+        let prefix = format!(
+            "{} dup = a -> pure a >>= x -> x;x
+            dup (pure 1) >>= n -> ",
+            include_str!("../prelude.mini")
+        );
+        check(&format!(
+            "{prefix} dup (pure (y -> y)) >>= f -> print (f n)"
+        ))
+        .unwrap()
+        .check_io()
+        .unwrap();
+        mismatch(&format!("{prefix} dup (pure 1.25) >>= m -> print (n + m)"));
     }
 
     #[test]
