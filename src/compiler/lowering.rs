@@ -157,19 +157,28 @@ struct CallSignature {
 }
 
 impl CallSignature {
+    // Opaque nested signatures and pending calls can carry state that
+    // a substitution of this signature's variables does not describe.
+    fn has_structural_body(&self) -> bool {
+        self.calls.is_empty()
+            && self.blocked_on.is_empty()
+            && !self
+                .local_types
+                .values()
+                .any(|n| matches!(n, Some(TypeNode::Signature(..))))
+    }
+
     // Sharing a result is sound only if no independent fresh unknown can
     // escape the call. Captures are already shared by the callee instance.
     fn determined_by_input(&self) -> bool {
         let Some(Some(TypeNode::Arrow { from, .. })) = self.local_types.get(&self.root) else {
             return false;
         };
-        self.calls.is_empty()
-            && self.blocked_on.is_empty()
-            && self.local_types.iter().all(|(id, node)| match node {
-                None => id == from,
-                Some(TypeNode::Signature(..)) => false,
-                Some(_) => true,
-            })
+        self.has_structural_body()
+            && self
+                .local_types
+                .iter()
+                .all(|(id, node)| node.is_some() || id == from)
     }
 }
 
@@ -691,6 +700,52 @@ impl Unifier {
         }
     }
 
+    // For a fixed structural signature, its variable bindings and captures
+    // determine the output. Compare those, not the fresh tuple/union wrappers.
+    // A repeated state permits skipping whole periods, including after a prefix.
+    fn solve_repeated(
+        &mut self,
+        call: Call,
+        scheme: &CallSignature,
+        env: &[(TypeId, TypeId)],
+        budget: &mut usize,
+    ) -> Result<(), CompileError> {
+        let variables: Vec<_> = scheme
+            .local_types
+            .iter()
+            .filter_map(|(&id, node)| node.is_none().then_some(id))
+            .collect();
+        let mut seen = HashMap::new();
+        let mut current = call.argument;
+        let mut remaining = call.repeat;
+        while remaining > 0 {
+            // Same cost as opening the signature and solving its arrow.
+            *budget = budget
+                .checked_sub(2)
+                .ok_or(CompileError::CallResolutionLimit)?;
+            let fresh = self.copy_types(scheme, env);
+            let Some(TypeNode::Arrow { from, to }) = self.head.get(&fresh[&scheme.root]).cloned()
+            else {
+                unreachable!("signature root is an arrow")
+            };
+            self.equal(from, current)?;
+            self.simplify_ready(budget)?;
+            current = to;
+            remaining -= 1;
+            let state: Vec<_> = variables
+                .iter()
+                .map(|id| fresh[id])
+                .chain(env.iter().map(|&(_, id)| id))
+                .map(|id| self.head.find(&id))
+                .collect();
+            if let Some(previous) = seen.insert(state, remaining) {
+                remaining %= previous - remaining;
+                seen.clear();
+            }
+        }
+        self.equal(call.result, current)
+    }
+
     // With the right operand unknown, a tuple may select any slot and a
     // union always calls its payload. Only reject when all paths are impossible.
     fn dispatch_candidates(&mut self, callee: TypeId) -> (bool, HashSet<TypeId>) {
@@ -784,6 +839,13 @@ impl Unifier {
                 call
             };
             if call.repeat > 1 {
+                if let TypeNode::Signature(scheme, env) = &node
+                    && scheme.has_structural_body()
+                    && self.recursive_instance(scheme, env).is_none()
+                {
+                    self.solve_repeated(call, scheme, env, budget)?;
+                    continue;
+                }
                 // A single edge represents a path of calls, not an equality
                 // between its intermediate types. Open only the next step.
                 let mid = self.new_type();
@@ -993,12 +1055,11 @@ impl Unifier {
         TypeNode::Signature(Rc::new(scheme), env)
     }
 
-    fn instantiate(
+    fn copy_types(
         &mut self,
         scheme: &CallSignature,
         env: &[(TypeId, TypeId)],
-        callee: Option<TypeId>,
-    ) -> TypeId {
+    ) -> HashMap<TypeId, TypeId> {
         // Allocate the entire instance before linking children, including cycles.
         let mut fresh: HashMap<_, _> = env.iter().copied().collect();
         for &id in scheme.local_types.keys() {
@@ -1011,6 +1072,17 @@ impl Unifier {
                     .expect("fresh type");
             }
         }
+        fresh
+    }
+
+    fn instantiate(
+        &mut self,
+        scheme: &CallSignature,
+        env: &[(TypeId, TypeId)],
+        callee: Option<TypeId>,
+    ) -> TypeId {
+        let fresh = self.copy_types(scheme, env);
+        let instance = |id| fresh.get(&id).copied().unwrap_or(id);
         let root = instance(scheme.root);
         if let Some(callee) = callee {
             for call in &scheme.calls {
@@ -1644,6 +1716,54 @@ mod tests {
         let prefix = "id = x -> x, t = f -> x -> f (f x), many = t t t t";
         check(&format!("{prefix}, many id 1 + 1, many id 1.25")).unwrap();
         mismatch(&format!("{prefix}, many id 1.25 + 1"));
+    }
+
+    #[test]
+    fn repeated_calls_skip_cycles_and_keep_the_remainder() {
+        let prefix = "t = f -> x -> f (f x), many = t t t t";
+        let flip = "flip = (a,b) -> (b,a)";
+        check(&format!(
+            "{prefix}, {flip}, (a,b) = many flip (1,1.25), a + 1"
+        ))
+        .unwrap();
+        mismatch(&format!(
+            "{prefix}, {flip}, (a,b) = many flip (1,1.25), b + 1"
+        ));
+        // 65536 mod 3 = 1. All three positions have different types.
+        let rotate = "rot = (a,b,c) -> (b,c,a)";
+        check(&format!(
+            "{prefix}, {rotate}, (a,b,c) = many rot (1,1.25,()), c + 1"
+        ))
+        .unwrap();
+        mismatch(&format!(
+            "{prefix}, {rotate}, (a,b,c) = many rot (1,1.25,()), a + 1"
+        ));
+    }
+
+    #[test]
+    fn repeated_calls_handle_odd_counts_and_nonperiodic_prefixes() {
+        let prefix = "t = f -> x -> f (f x), many = t t t t";
+        let odd = "odd = f -> x -> f (many f x)";
+        check(&format!(
+            "{prefix}, {odd}, (a,b) = odd ((x,y) -> (y,x)) (1.25,1), a + 1"
+        ))
+        .unwrap();
+        let shift = "make = k -> (a,b,c) -> (b,a,k)";
+        check(&format!(
+            "{prefix}, {shift}, (a,b,c) = many (make 2) (1,1.25,()), a + c"
+        ))
+        .unwrap();
+        mismatch(&format!(
+            "{prefix}, {shift}, (a,b,c) = many (make 1.25) (1,1.25,()), a + c"
+        ));
+    }
+
+    #[test]
+    fn ever_growing_inputs_do_not_form_a_cycle() {
+        assert!(matches!(
+            check("t = f -> x -> f (f x), wrap = x -> (x,x), t t t t wrap 1"),
+            Err(CompileError::CallResolutionLimit)
+        ));
     }
 
     #[test]

@@ -71,6 +71,6 @@ fn blocks_evaluate_in_order_and_return_the_last_value() {
 fn sharing_type_results_preserves_runtime_calls() {
     assert_stdout(
         run("tests/fixtures/call_graph.mini").unwrap(),
-        "1\n2\n2\n3\n3\n",
+        "1\n2\n2\n3\n3\n42\n",
     );
 }

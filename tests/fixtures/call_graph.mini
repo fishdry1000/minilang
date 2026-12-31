@@ -4,3 +4,6 @@ print (t t t t id 1)
 trace = x -> { print x, x }
 t trace 2
 (trace 3, trace 3)
+flip = (x, y) -> (y, x)
+(a, b) = t t t t flip (42, 1.25)
+print a
