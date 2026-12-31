@@ -16,6 +16,7 @@ pub enum Code {
     Alias,
     Force,
     Swap,
+    Drop,
     Push(Literal),
     Store,
     Deref,
@@ -37,6 +38,7 @@ impl fmt::Display for Code {
             Code::Project => write!(f, "project"),
             Code::Alias => write!(f, "alias"),
             Code::Force => write!(f, "force"),
+            Code::Drop => write!(f, "drop"),
             Code::Swap => write!(f, "swap"),
             Code::Call => write!(f, "call"),
             Code::Push(v) => write!(f, "push   {v}"),
@@ -100,6 +102,7 @@ impl fmt::Display for ByteCode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Builtin {
+    Sequence,
     Read,
     Print,
     Add,
@@ -110,6 +113,7 @@ enum Builtin {
 
 fn builtin_operation(name: &str) -> Option<Builtin> {
     Some(match name {
+        ";" => Builtin::Sequence,
         "read" => Builtin::Read,
         "print" => Builtin::Print,
         "+" => Builtin::Add,

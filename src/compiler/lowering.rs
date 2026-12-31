@@ -1173,6 +1173,19 @@ impl LoweredASTManager {
                         to: TypeId::Int,
                     }
                 }
+                Builtin::Sequence => {
+                    let left = self.new_type();
+                    let right = self.new_type();
+                    let pair = self.new_type();
+                    self.unifier.unify(Constraint {
+                        object: pair,
+                        kind: ConstraintKind::Tuple(vec![left, right]),
+                    })?;
+                    ConstraintKind::Arrow {
+                        from: pair,
+                        to: right,
+                    }
+                }
                 Builtin::Read => ConstraintKind::Eq(TypeId::Int),
                 Builtin::Print => ConstraintKind::Arrow {
                     from: self.new_type(),
@@ -1193,7 +1206,10 @@ impl LoweredASTManager {
             object: ty,
             kind: ck,
         })?;
-        if matches!(kind, LoweredASTKind::Builtin(Builtin::Print)) {
+        if matches!(
+            kind,
+            LoweredASTKind::Builtin(Builtin::Print | Builtin::Sequence)
+        ) {
             self.finish_signature(
                 id,
                 self.unifier.calls.len(),

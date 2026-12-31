@@ -64,33 +64,37 @@ fn sugar(name: &str) -> Option<Sugar> {
             combine: Combine::Right,
             priority: 2,
         },
-        "||" => Sugar {
-            combine: Combine::Left,
+        ";" => Sugar {
+            combine: Combine::Right,
             priority: 3,
         },
-        "&&" => Sugar {
+        "||" => Sugar {
             combine: Combine::Left,
             priority: 4,
         },
-        "==" | "!=" | "<" | "<=" | ">" | ">=" => Sugar {
+        "&&" => Sugar {
             combine: Combine::Left,
             priority: 5,
         },
-        "&" => Sugar {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => Sugar {
             combine: Combine::Left,
             priority: 6,
         },
-        "+" | "-" => Sugar {
+        "&" => Sugar {
             combine: Combine::Left,
             priority: 7,
         },
-        "*" | "/" | "%" => Sugar {
+        "+" | "-" => Sugar {
             combine: Combine::Left,
             priority: 8,
         },
+        "*" | "/" | "%" => Sugar {
+            combine: Combine::Left,
+            priority: 9,
+        },
         "^" => Sugar {
             combine: Combine::Right,
-            priority: 9,
+            priority: 10,
         },
         _ => return None,
     })
@@ -487,8 +491,8 @@ mod tests {
     #[test]
     fn infix_continuations_keep_precedence_and_associativity() {
         for op in [
-            "=", ":", "->", "||", "&&", "==", "!=", "<", "<=", ">", ">=", "&", "+", "-", "*", "/",
-            "%", "^",
+            "=", ":", "->", ";", "||", "&&", "==", "!=", "<", "<=", ">", ">=", "&", "+", "-", "*",
+            "/", "%", "^",
         ] {
             for (left, right) in [("\n", " "), (" ", "\n"), ("\n", "\n")] {
                 let source = format!("a{left}{op}{right}b");
@@ -507,6 +511,7 @@ mod tests {
             ("{a * b\n+ c *\nd\n- e}", "{a * b + c * d - e}"),
             ("a // left\r\n\r\n + // right\r\n// comment\r\nb", "a + b"),
             ("a ^\nb\n^ c", "a ^ (b ^ c)"),
+            ("f = x -> a;b;c + d", "f = x -> (a ; (b ; (c + d)))"),
             ("f = +\nprint 1", "f = +, print 1"),
             ("a,\n+ (b,c)", "a, + (b,c)"),
             ("a +,\nb", "a +, b"),

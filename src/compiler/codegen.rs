@@ -41,22 +41,14 @@ impl Compiler {
             return function;
         }
 
-        let operation = match builtin {
-            Builtin::Read => unreachable!("read is a value"),
-            Builtin::Print => Code::Print,
-            Builtin::Add => Code::Add,
-            Builtin::Mul => Code::Mul,
-            Builtin::Sub => Code::Sub,
-            Builtin::Dev => Code::Dev,
-        };
-
         let function = self.new_function(Vec::new());
         // The stack contains the argument reference and then the closure base.
         self.store(function, SAVED_BASE);
         self.emit(function, Code::Force);
-        if matches!(operation, Code::Print) {
+        if builtin == Builtin::Print {
             self.emit(function, Code::Print);
             self.allocate(function, 0);
+            self.allocate(function, 1);
         } else {
             let argument = self.ra.new_address();
             self.store(function, argument);
@@ -64,12 +56,24 @@ impl Compiler {
             self.load_field(function, argument, 2);
             self.load_field(function, argument, 1);
             self.emit(function, Code::Force);
-            self.emit(function, Code::Swap);
-            self.emit(function, Code::Force);
-            self.emit(function, operation);
+            if builtin == Builtin::Sequence {
+                // Discard the forced left value and return the original right reference.
+                self.emit(function, Code::Drop);
+            } else {
+                self.emit(function, Code::Swap);
+                self.emit(function, Code::Force);
+                let operation = match builtin {
+                    Builtin::Add => Code::Add,
+                    Builtin::Mul => Code::Mul,
+                    Builtin::Sub => Code::Sub,
+                    Builtin::Dev => Code::Dev,
+                    _ => unreachable!("expected a binary arithmetic operation"),
+                };
+                self.emit(function, operation);
+                self.allocate(function, 1);
+            }
         }
 
-        self.allocate(function, 1);
         self.builtins.insert(builtin, function);
         function
     }

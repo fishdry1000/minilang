@@ -148,3 +148,29 @@ fn demand_errors_are_reported() {
         assert!(stderr.contains(error), "{source}: {stderr}");
     }
 }
+
+#[test]
+fn sequence_orders_effects_and_returns_the_right_value() {
+    let source = "trace = x -> print x; x + 1
+        print 1; // continue
+        print { print 2
+            ; trace 3 };
+        print read";
+    assert_stdout(run_source(source, "5\n"), "1\n2\n3\n4\n5\n");
+}
+
+#[test]
+fn sequence_is_lazy_shared_and_only_forces_the_outer_value() {
+    let source = "unused = print 0; read
+        x = print 1; 21
+        (print 2, read);print (x + x)";
+    assert_stdout(run_source(source, ""), "1\n42\n");
+}
+
+#[test]
+fn sequence_can_be_passed_as_a_polymorphic_function() {
+    let source = "seq = (;)
+        f = seq (print 1, x -> x)
+        print (f (seq (2, 42)))";
+    assert_stdout(run_source(source, ""), "1\n42\n");
+}

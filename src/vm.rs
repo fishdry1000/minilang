@@ -102,6 +102,9 @@ pub fn run(code: &ByteCode) -> Result<(), VMError> {
         };
         match c {
             Code::Force => work.push(Work::Force),
+            Code::Drop => {
+                stack.pop().ok_or(VMError::EmptyStack(Code::Drop))?;
+            }
             Code::Swap => {
                 let len = stack.len();
                 if len < 2 {
