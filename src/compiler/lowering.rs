@@ -265,7 +265,7 @@ struct Unifier {
     calls: Vec<Call>,
     // Include deferred closure checks even when the body discards their values.
     closures: Vec<TypeId>,
-    waiting: HashMap<TypeId, Vec<TypeId>>,
+    waiting: HashMap<TypeId, HashSet<TypeId>>,
     ready: Vec<TypeId>,
     simplifying: Vec<OpenSignature>,
 }
@@ -506,7 +506,7 @@ impl Unifier {
     }
 
     fn set_head(&mut self, id: TypeId, node: TypeNode) -> Result<(), CompileError> {
-        self.watch(id, &node);
+        self.watch(id, &node, &HashSet::new());
         let equations = self
             .head
             .insert(&id, node, solve_type_nodes)
@@ -533,22 +533,30 @@ impl Unifier {
         }
     }
 
-    fn watch(&mut self, id: TypeId, node: &TypeNode) {
+    // A fresh instance must check even already-known captures. When closing
+    // it again, only newly available dependencies can justify another pass.
+    fn watch(&mut self, id: TypeId, node: &TypeNode, observed: &HashSet<TypeId>) {
         let TypeNode::Signature(scheme, env) = node else {
             return;
         };
-        if !scheme.blocked_on.is_empty() {
-            self.closures.push(id);
+        if scheme.blocked_on.is_empty() {
+            return;
         }
+        self.closures.push(id);
+        let mut ready = false;
         for &(key, ty) in env {
-            if scheme.blocked_on.contains(&key) {
-                let root = self.head.find(&ty);
-                if self.head.get(&root).is_some() {
-                    self.ready.push(id);
-                } else {
-                    self.waiting.entry(root).or_default().push(id);
-                }
+            if !scheme.blocked_on.contains(&key) {
+                continue;
             }
+            let root = self.head.find(&ty);
+            if self.head.get(&root).is_none() {
+                self.waiting.entry(root).or_default().insert(id);
+            } else if !observed.contains(&root) && !self.head.eq(&root, &id) {
+                ready = true;
+            }
+        }
+        if ready {
+            self.ready.push(id);
         }
     }
 
@@ -559,15 +567,24 @@ impl Unifier {
             let Some(TypeNode::Signature(scheme, env)) = self.head.get(&id).cloned() else {
                 continue;
             };
-            if !env.iter().any(|(key, ty)| {
-                scheme.blocked_on.contains(key)
-                    && self.head.get(ty).is_some()
-                    && !self.head.eq(ty, &id)
-            }) || self
+            if self
                 .simplifying
                 .iter()
                 .any(|active| Rc::ptr_eq(&active.scheme, &scheme))
             {
+                continue;
+            }
+            // Snapshot before solving: nested calls may resolve other blockers.
+            let known: Vec<_> = env
+                .iter()
+                .filter_map(|&(key, ty)| {
+                    (scheme.blocked_on.contains(&key)
+                        && self.head.get(&ty).is_some()
+                        && !self.head.eq(&ty, &id))
+                    .then_some(ty)
+                })
+                .collect();
+            if known.is_empty() {
                 continue;
             }
             *budget = budget
@@ -607,7 +624,9 @@ impl Unifier {
             }
             let simplified = self.generalize(root, &environment, &calls, closure_start);
             self.ready = siblings;
-            self.watch(id, &simplified);
+            // Unification can have changed the representatives of known captures.
+            let observed = known.into_iter().map(|ty| self.head.find(&ty)).collect();
+            self.watch(id, &simplified, &observed);
             *self.head.get_mut(&id).unwrap() = simplified;
         }
         Ok(())
@@ -1781,6 +1800,37 @@ mod tests {
             check("t = f -> x -> f (f x), wrap = x -> (x,x), t t t t wrap 1"),
             Err(CompileError::CallResolutionLimit)
         ));
+    }
+
+    #[test]
+    fn recursive_closure_stops_at_unchanged_captures() {
+        let prefix = "f = x -> y -> f (x y)";
+        check(prefix).unwrap();
+        check(&format!("{prefix}, f (x -> x) (y -> y)")).unwrap();
+        mismatch(&format!("{prefix}, f 1"));
+        mismatch(&format!("{prefix}, f (x -> x) 1"));
+    }
+
+    #[test]
+    fn recursive_bind_checks_nested_continuations_when_input_becomes_known() {
+        let prefix = "
+            pure = x -> (x | |)
+            print = x -> (| (x, pure ()) |)
+            read = (| | pure)
+            bind = (io, k) -> (
+                x -> k x,
+                (n, next) -> (| (n, bind (next, k)) |),
+                receive -> (| | (x -> bind (receive x, k)))
+            ) io
+            feed = n -> (x -> x, x -> x, receive -> receive n)
+            output = (x -> x, (n, next) -> n + 1, x -> x)
+            program = bind (read, x -> bind (read, y -> print (x + y)))
+        ";
+        check(&format!("{prefix} output (feed 1 (feed 2 program))")).unwrap();
+        mismatch(&format!("{prefix} feed 1.25 (feed 2 program)"));
+        mismatch(&format!("{prefix} feed 1 (feed 2.5 program)"));
+        check(&format!("{prefix} bind (print 1, _ -> print 2)")).unwrap();
+        mismatch(&format!("{prefix} bind (pure 1.25, x -> print (x + 1))"));
     }
 
     #[test]
