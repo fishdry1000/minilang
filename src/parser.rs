@@ -129,7 +129,7 @@ pub fn parse(code: Vec<Token>) -> Result<AST, ParserError> {
         tokens: code,
         position: 0,
     }
-    .parse_sequence(None, false)
+    .parse_sequence(None, true)
 }
 
 struct Parser {
@@ -400,7 +400,30 @@ mod tests {
             parse_source("f{(g\n x)\ny}"),
             parse_source("f ((| x -> x)(g x,y))")
         );
-        assert_eq!(parse_source("f\nx"), parse_source("f x"));
+    }
+
+    #[test]
+    fn files_are_implicit_blocks() {
+        for source in [
+            "",
+            "a,",
+            "a, b",
+            "f\nx",
+            "a\r\n// comment\r\nb,\nc",
+            "(f\nx)\n(a, b)",
+            "{a\nb}\nc",
+        ] {
+            assert_eq!(
+                parse_source(source),
+                parse_source(&format!("{{{source}}}")),
+                "{source:?}"
+            );
+        }
+        assert_eq!(
+            parse_source("a\nb\nc"),
+            parse_source("(| | x -> x)(a, b, c)")
+        );
+        assert_eq!(parse_source("a,"), name("a"));
     }
 
     #[test]
@@ -472,18 +495,18 @@ mod tests {
 
     #[test]
     fn parse_comma() {
-        assert_eq!(parse_source("a,"), tuple(vec![name("a")]));
-        assert_eq!(parse_source("a, b"), tuple(vec![name("a"), name("b")]));
+        assert_eq!(parse_source("(a,)"), tuple(vec![name("a")]));
+        assert_eq!(parse_source("(a, b)"), tuple(vec![name("a"), name("b")]));
         assert_eq!(
             parse_source("(a, b, c)"),
             tuple(vec![name("a"), name("b"), name("c")]),
         );
         assert_eq!(
-            parse_source("a, (b, c,)"),
+            parse_source("(a, (b, c,))"),
             tuple(vec![name("a"), tuple(vec![name("b"), name("c")])]),
         );
         assert_eq!(
-            parse_source("a,(b,c),d"),
+            parse_source("(a,(b,c),d)"),
             tuple(vec![
                 name("a"),
                 tuple(vec![name("b"), name("c")]),
@@ -491,7 +514,7 @@ mod tests {
             ]),
         );
         assert_eq!(
-            parse_source("a, b, (), "),
+            parse_source("(a, b, (), )"),
             tuple(vec![name("a"), name("b"), tuple(vec![])]),
         );
         assert_eq!(
@@ -503,7 +526,7 @@ mod tests {
             call(tuple(vec![name("x"), name("y")]), name("f")),
         );
         assert_eq!(
-            parse_source("((),), (),"),
+            parse_source("(((),), (),)"),
             tuple(vec![tuple(vec![tuple(vec![])]), tuple(vec![])]),
         );
     }
@@ -538,7 +561,7 @@ mod tests {
     #[test]
     fn parse_comma_pipe() {
         assert_eq!(
-            parse_source("a|, |||b|, c,"),
+            parse_source("(a|, |||b|, c,)"),
             tuple(vec![
                 union(name("a"), 0, 2),
                 union(name("b"), 3, 5),
@@ -546,7 +569,7 @@ mod tests {
             ]),
         );
         assert_eq!(
-            parse_source("a,|b"),
+            parse_source("(a,|b)"),
             tuple(vec![name("a"), union(name("b"), 1, 2)]),
         );
     }

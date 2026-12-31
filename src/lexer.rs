@@ -131,9 +131,9 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, LexerError> {
             Status::Normal => {
                 if c.is_whitespace() {
                     eater.step(c.len_utf8());
-                    // Only a newline directly inside braces separates expressions.
+                    // The file is an implicit block. Parentheses suspend newline separators.
                     if matches!(c, '\n' | '\r')
-                        && delimiters.last() == Some(&'{')
+                        && delimiters.last() != Some(&OPEN_CHAR)
                         && eater.result.last().is_some_and(|t| {
                             !matches!(t.value, TokenKind::BlockOpen | TokenKind::Comma)
                         })
@@ -265,6 +265,7 @@ mod tests {
         let output = vec![
             name("a"),
             name("b"),
+            TokenKind::Comma,
             name("c"),
             name("d"),
             int(33),
@@ -278,6 +279,7 @@ mod tests {
             name("."),
             name("xxxxxx"),
             name("?"),
+            TokenKind::Comma,
             name("x0"),
             name("."),
             int(14),
@@ -319,7 +321,7 @@ mod tests {
         let output = vec![name("aa"), name("bb"), name("."), name("c")];
         assert_eq!(get_token_kind(input), output);
         let input = "aa///comment\nbb//another\n//->.?";
-        let output = vec![name("aa"), name("bb")];
+        let output = vec![name("aa"), TokenKind::Comma, name("bb"), TokenKind::Comma];
         assert_eq!(get_token_kind(input), output);
         let input = "//only\n//comment";
         let output = vec![];
